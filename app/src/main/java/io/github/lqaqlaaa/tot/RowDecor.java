@@ -14,6 +14,8 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     private final int original; // 昵称和时间提出宽度要求前的原生最小宽度。
     private int first = -1, second = -1; // 各记录一次两种异步装饰写过的宽度，顺序不固定。
     private Runnable skin, header, stamp, avatar; // 逐个接收本次绑定的恢复动作，不保存消息项。
+    private static int errors; // 头像、昵称和时钟分别限次诊断，避免一个故障掩盖另一个。
+    private Runnable late; // 仅在初次缺少接收槽位时排队一次，重绑时取消。
     private boolean closed; // 防止行重绑和文字重绑重复撤销同一装饰。
 
     private RowDecor(View root, View target, TextBinding text) { // 只接收本次已核对归属的控件。
@@ -50,7 +52,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
         else decor.second = value; // 记录后覆盖者，解绑时无需猜测异步先后。
     }
 
-    static void bind(View root, View target, TextBinding text, View nick, View photo, BubblePosition position, boolean outgoing, long time) { // 仅在宿主整行布局或独立重绘成功后接入。
+    static void bind(View root, View target, TextBinding text, boolean groupHead, View fresh, BubblePosition position, boolean outgoing, long time) { // 仅在宿主整行布局或独立重绘成功后接入。
         clear(root); // 同行更换内容时先回收原装饰。
         clear(target); // 控件被移到其他行时也不能重复挂接。
         RowDecor decor = new RowDecor(root, target, text); // 状态只随这一行存在。
@@ -61,24 +63,57 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
             root.addOnLayoutChangeListener(decor); // 让视图在实际使用期间持有撤销句柄。
             boolean night = HostPalette.night(target.getContext()); // 以当前 TIM 主题而非模块页面为准。
             boolean reply = text == null && MediaStyle.replyTarget(target); // 内卡里的图片不是独立媒体。
-            boolean media = text == null && !reply; // 调用端只传递已核对的三种非文字目标。
+            boolean media = text == null && !reply; // 单图、视频、多图、表情使用媒体时间层，不给引用正文套媒体底板。
             if (reply) decor.skin = MediaStyle.reply(target, outgoing, night, position); // 先安置外气泡和内卡，保留原生点击。
             if (media) decor.skin = MediaStyle.media(target, outgoing, position); // 只裁剪媒体主体，不接管播放器。
-            if (!outgoing && nick != null && !media) decor.header = SenderHeader.attach(target, nick, position, night, false); // 原生显示的接收昵称仅在组首尝试内移。
-            if (time > 0L) { // 时间不可用时保留原分隔符，不显示伪造时刻。
-                float density = target.getResources().getDisplayMetrics().density; // 物理留白跟随当前屏幕密度。
-                int edge = Math.max(1, Math.round(6f * density)); // 媒体标记与圆角之间留出安全距离。
-                int right = media ? edge : BubblePosition.rightPx(outgoing, density); // 时间不进入发送气泡的尾尖。
-                int bottom = media ? edge : Math.max(0, target.getPaddingBottom() - Math.round(4f * density)); // 正文标记放在可见底边内侧，保留外间隙。
-                if (media && MediaStyle.videoTarget(target)) bottom += Math.round(22f * density); // 避开视频底部原有的时长与进度区域。
-                TextView label = text != null && text.text instanceof TextView body ? body : null; // 快速文字和引用使用单独的时间行以避免遮字。
-                decor.stamp = MessageStamp.attach(target, label, time, outgoing, night, media, right, bottom); // 只传本次显示所需的纪元时间。
+            if (!outgoing) decor.sender(position, groupHead, fresh, night, media, true); // 包括引用与媒体，组内缺头像的行也提供轨道边界。
+            if (time > 0L) { // 不用系统当前时刻填补空数据。
+                try { // 时间排版不能让头像或群昵称随之失效。
+                    float density = target.getResources().getDisplayMetrics().density; // 按实际窗口密度计算避让。
+                    int edge = Math.max(1, Math.round(6f * density)); // 媒体层可按测量结果再收紧留白。
+                    int right = media ? edge : BubblePosition.rightPx(outgoing, density); // 发送侧给尾尖留位。
+                    int bottom = media ? edge : Math.max(0, target.getPaddingBottom() - Math.round(4f * density)); // 引用外框由时间层检查实际可用底距。
+                    if (media && MediaStyle.videoTarget(target)) bottom += Math.round(22f * density); // 保留原播放进度和时长显示区域。
+                    TextView label = text != null && text.text instanceof TextView body ? body : null; // 非标准控件按独立分支避开内容。
+                    decor.stamp = MessageStamp.attach(target, label, time, outgoing, night, media, right, bottom); // 引用传空正文且不启用媒体底板。
+                } catch (RuntimeException | LinkageError failure) { // 各自处理异常，不撤销成功的原生槽位绑定。
+                    report(1, "时间标记", failure); // 不输出时刻。
+                }
             }
-            if (!outgoing) decor.avatar = AvatarRail.attach(root, target, photo, position); // 无头像的组内行仍提供可视区边界。
         } catch (RuntimeException | LinkageError failure) { // 不把损坏的半套装饰交给下一次重绑。
             decor.close(); // 先还原本次已改部分。
             throw failure; // 交给调用入口统一记录脱敏故障。
         }
+    }
+
+    private void sender(BubblePosition position, boolean groupHead, View fresh, boolean night, boolean media, boolean firstPass) { // 每次只装配尚未成功的昵称或头像。
+        if (closed || current(root) != this || !ChatRows.contains(root, target)) return; // 拒绝复用后才抵达的定位任务。
+        if (groupHead && header == null) { // 只为接收侧群组首或独立消息定位原生名称。
+            try { // 不让昵称控件异常中断整段头像跟随。
+                View nick = SenderHeader.nickname(root); // 返回原生槽位，由其监听具体标签的异步布局。
+                if (nick != null) header = SenderHeader.attach(target, nick, position, night, media, fresh); // 在所有已支持消息上方保留昵称，不添加气泡内距。
+            } catch (RuntimeException | LinkageError failure) { // 未找到原生昵称时不造替代姓名。
+                report(2, "群昵称", failure); // 不记录用户标识。
+            }
+        }
+        if (firstPass) { // 轨道自己的预绘制会补查尚未挂窗的头像，不能因昵称迟到而重建轨道。
+            try { // 即使昵称槽或控制器不完整，也登记这一段的几何边界。
+                View photo = SenderHeader.avatar(root); // 允许本轮没有可见头像，由同组已加载的原生控件提供画面。
+                avatar = AvatarRail.attach(root, target, photo, position); // 只在初次绑定安装一次，避免滚动中断开触摸转交。
+            } catch (RuntimeException | LinkageError failure) { // 头像异常不影响时间与原生消息。
+                report(4, "头像随动", failure); // 不记录身份和具体头像数据。
+            }
+        }
+        if (firstPass && groupHead && header == null) { // 缺失昵称槽时仅额外查找一次，其他情况由槽位监听处理。
+            late = () -> sender(position, groupHead, fresh, night, media, false); // 重查时再次验证行所有权。
+            root.post(late); // 首帧挂窗后再取一次尚未创建的槽位。
+        }
+    }
+
+    private static void report(int bit, String part, Throwable error) { // 对每一类显示问题只给一条无身份诊断。
+        if ((errors & bit) != 0) return; // 已报告则不按消息输出。
+        errors |= bit; // 保留同一次进程内已报告标记。
+        TotEntry.log(part + "暂不可用，其余布局独立处理：" + error.getClass().getSimpleName()); // 仅报告功能和异常类别。
     }
 
     @Override // 即使一行在同一控件内更换层次，也要检查目标是否仍属该行。
@@ -102,9 +137,10 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
         if (current(root) == this) ACTIVE.remove(root); // 只删除仍指向本实例的行索引。
         if (current(target) == this) ACTIVE.remove(target); // 避免宽度变更期间再次登记。
         undo(() -> root.removeOnLayoutChangeListener(this)); // 隔离宿主监听异常，仍继续解除各项装饰。
-        undo(avatar); // 先终止跨行绘制和触摸代理。
+        if (late != null) undo(() -> root.removeCallbacks(late)); // 主动移除尚未执行的昵称定位，关闭标记仍阻止已经出队的任务。
+        undo(avatar); // 终止跨行绘制和触摸代理，再恢复其余显示属性。
         undo(stamp); // 取消异步定位，移除本行时间。
-        undo(header); // 恢复昵称的原始位置及留白。
+        undo(header); // 撤回本轮的昵称槽位可见性和宽度修订。
         if (first >= 0) undo(() -> { // 只有本次增宽过才需要复核中间值，异常不再阻断底图恢复。
             int width = target.getMinimumWidth(); // 逆序恢复后可能因异步插入顺序仍残留中间宽度。
             if (width != original && (width == first || width == second)) target.setMinimumWidth(original); // 未知第三方写入不回滚。

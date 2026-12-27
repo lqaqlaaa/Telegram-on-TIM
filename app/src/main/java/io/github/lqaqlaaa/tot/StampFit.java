@@ -63,4 +63,27 @@ final class StampFit { // 只保存一次测量的距离，不依赖视图、文
         if (stampTop < lineTop || stampTop + height < lineBottom) return false; // 大字号时间不能侵入上一行，也不在被截断的末行旁强行显示。
         return lineRight + gapX <= x(hostWidth); // 保留亚像素右界，净距少一小数像素也要另行。
     }
+
+    static int mediaInset(int extent, int mark, int edge, int end) { // 单轴上优先完整显示圆底，普通留边可收紧，视频底部控制带不可借用。
+        if (mark <= 0 || extent < mark || extent > 0x00FFFFFF || edge < 0 || end < 0) return -1; // 未测量、图形本身越界或参数非法时等待下一次真实布局。
+        int spare = extent - mark; // 先减图形尺寸，避免极大的预留与图形相加回绕。
+        if (end > edge) return end <= spare ? end : -1; // 调用方额外保留了时长和进度条，哪怕差一像素也不得进入。
+        return Math.min(end, spare / 2); // 空间紧张时均摊到两侧，奇数余量留给左边或上边。
+    }
+
+    static boolean overlaps(int x, int y, int width, int height, int left, int top, int right, int bottom) { // 时间和可操作控件使用同一父级坐标，边界相接不算遮挡。
+        return width > 0 && height > 0 && right > left && bottom > top && x < right && y < bottom && (long) x + width > left && (long) y + height > top; // 长整数保护滚动或平移后的右下角，零面积不拦截。
+    }
+
+    boolean beside(int hostWidth, int childRight) { // 引用的整块子控件已经靠左时，无需知道其内部如何绘制。
+        return hostWidth >= minWidth && childRight >= 0 && (long) childRight + gapX <= x(hostWidth); // 必须连同净距完全落在时间左侧，不能依靠裁切换空间。
+    }
+
+    int replyBottom(int hostHeight, int paddingBottom, int contentBottom) { // 按挡住时间列的最下边界计算新下内距，左侧已避开的子项不计入。
+        if (paddingBottom < 0 || contentBottom < 0 || paddingBottom > hostHeight || contentBottom > hostHeight) return -1; // 无效边界不能推断空白或发起扩容。
+        int free = hostHeight - contentBottom; // 把实体内距和子项本来就有的下方空白一起计入。
+        if (free >= rowBottom) return paddingBottom; // 已有的净空足够时连一像素也不追加。
+        if (free < paddingBottom || (long) hostHeight + rowBottom - free > 0x00FFFFFF) return -1; // 内容侵入原内距或预期高度越界时不冒险改变选择容器。
+        return rowBottom - (free - paddingBottom); // 从整行需求扣除已有额外空白，结果是绝对内距而非反复累加的增量。
+    }
 }

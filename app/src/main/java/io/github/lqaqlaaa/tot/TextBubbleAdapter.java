@@ -138,7 +138,9 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             String reason = old == null ? "没有底图" : tint != null && !fixedTint ? "保留宿主着色" : "透明、动态或未识别背景 " + old.getClass().getSimpleName(); // 仅报告 UI 类型，不输出行信息。
             if (!skipped[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "深色" : "浅色") + "正文跳过换色：" + reason); // 跳过原因与主题来源分开呈现。
             skipped[key] = true; // 不逐条记录消息。
-            return; // 单独的聊天行入口仍可按已知类型处理头像与时间。
+            TextBinding observed = new TextBinding(content, target, text, BubblePosition.SINGLE, null, null); // 不改原生皮肤，仍按该组件身份跟踪当前文字视图；组位由聊天行独立查询。
+            ChatRows.text(row, observed); // 与成功换色的文字共用重绑和撤销路径，不遗漏无底图的表情行。
+            return; // 保留原生字体、内距及背景。
         }
         BubblePosition original = BubblePosition.from(group.invoke(styles, row)); // 保留 TIM 对换人、时间和独立消息的判断。
         BubblePosition position = edges.resolve(row, original); // 只移除已确认跨越非文字行的连接，不增加宿主未给出的连接。

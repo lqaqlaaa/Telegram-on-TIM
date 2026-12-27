@@ -1,24 +1,28 @@
 package io.github.lqaqlaaa.tot; // 让媒体与回复复用普通气泡的分组、配色和留白规则。
 
 import android.content.res.ColorStateList; // 为可换肤的引用卡提供按压反馈，不覆盖宿主着色。
+import android.graphics.Canvas; // 只在竖标真正绘制后记录首次成功，不读取画布内容。
 import android.graphics.Outline; // 仅向系统声明媒体的可见边界，不访问其像素。
 import android.graphics.Path; // 在支持路径裁剪的系统上描述四个不同的圆角。
+import android.graphics.Rect; // 分开记住三层各自写入的物理内距，解绑时核实归属。
 import android.graphics.drawable.Drawable; // 保存原背景对象，复用时交还宿主。
-import android.graphics.drawable.GradientDrawable; // 分别绘制内卡的柔色底与起始侧强调线。
-import android.graphics.drawable.LayerDrawable; // 组合引用装饰并给外层气泡预留组间空隙。
+import android.graphics.drawable.GradientDrawable; // 分别绘制内卡柔色底和不受背景影响的左侧竖标。
+import android.graphics.drawable.LayerDrawable; // 只给外气泡预留组间空隙，不再用图层重力定位竖标。
 import android.graphics.drawable.RippleDrawable; // 通过背景响应原控件的按压状态，不接管跳转。
 import android.os.Build; // 在支持任意轮廓裁剪的系统上才启用分角路径。
 import android.os.Looper; // 拒绝在非主线程写入可能被复用的控件。
-import android.view.Gravity; // 将强调线固定在内卡文字起始侧并沿高度伸展。
 import android.view.View; // 只操作绑定端交付的目标和已核实的内卡。
 import android.view.ViewGroup; // 核对整行、引用外层及内卡的容器类型。
 import android.view.ViewOutlineProvider; // 提供随目标实际尺寸更新的系统裁剪轮廓。
+import android.widget.LinearLayout; // 仅对宿主选择容器下的直属内卡复制线性布局参数。
+import android.widget.RelativeLayout; // 验证真正承载引用内距的第三层内容容器。
 import java.lang.ref.WeakReference; // 防止清理函数直接持有列表行或媒体控件。
 
 final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独交付清理函数。
     private static final Runnable NONE = () -> {}; // 未接管控件时允许绑定端无条件调用清理。
     private static final int REPLY_ID = 0x7f09451b; // TIM 4.1.0 的引用选择容器，非外围前景布局。
     private static final int CARD_ID = 0x7f093e7c; // 引用布局包含的原文内卡，两条创建路径使用同一编号。
+    private static final int CONTENT_ID = 0x7f093e6b; // TIM 4.1.0 引用内卡下的直属内容层，布局和绑定都会给它加内距。
     private static final int PHOTO_ID = 0x7f0902f4; // 独立图片组件给实际图片设置的编号。
     private static final int VIDEO_ID = 0x7f0952ba; // 视频组件给播放容器设置的编号，不指向封面或按钮。
 
@@ -30,8 +34,9 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             String type = component.getClass().getName(); // 只取组件的二进制类名，不调用消息或身份接口。
             if ("com.tencent.mobileqq.aio.msglist.holder.component.reply.AIOReplyComponent".equals(type)) { // 只接受已核验的引用组件。
                 View outer = row.findViewById(REPLY_ID); // 从本行定位真正承载背景的选择容器。
-                if (findCard(outer) != null) return allowReply(outer) ? outer : null; // 两层归属可信且外层可改才允许后续样式和时间标记。
-                Notice.NO_REPLY.log("引用外层或直属内卡不匹配，已保留原布局。"); // 区分布局不兼容和交互态保护。
+                View card = findCard(outer); // 同时验证外层、内卡和承载留白的内容层，不降级到整行。
+                if (card != null) return allowReply(outer) && allowReply(card) ? outer : null; // 交互中不改测量，动态背景本身不再阻断竖标。
+                Notice.NO_REPLY.log("引用选择容器、内卡或内容层不匹配，已保留原布局。"); // 区分布局不兼容和交互态保护。
             } else if ("com.tencent.mobileqq.aio.msglist.holder.component.pic.AIOPicContentComponent".equals(type)) { // 排除引用缩略图、多图及其他图片模板。
                 View photo = row.findViewById(PHOTO_ID); // 只查找本行独立图片，不猜测任意图片子控件。
                 if (photoTarget(photo)) return photo; // 编号和实际类型同时吻合才交付。
@@ -157,37 +162,44 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
 
     static Runnable reply(View target, boolean outgoing, boolean night, BubblePosition position) { // 外层由绑定端确定为实际选择容器，不查找正文或发送者。
         if (target == null || position == null || Looper.myLooper() != Looper.getMainLooper()) return NONE; // 非主线程及缺少分组信息时不修改宿主。
-        Runnable undo = NONE; // 两层快照均就绪之前不更改宿主。
+        Runnable undo = NONE; // 三层快照和竖标清理句柄就绪之后才开始写入。
         try { // 写入前再核对内卡归属，防止识别后发生重绑。
             View card = findCard(target); // 只接受本次外气泡直属的已知内卡。
-            if (card == null || !allowReply(target)) return NONE; // 保护选择、按压和着色，不单独改动任意一层。
+            if (card == null || !allowReply(target) || !allowReply(card)) return NONE; // 不干扰禁用、选择和正在按压的宿主控件。
+            View content = card.findViewById(CONTENT_ID); // 只定位带内距的布局，不遍历其内部文字和缩略图。
+            if (!(content instanceof RelativeLayout) || content.getParent() != card) return NONE; // 视图被替换时不对旧层级应用尺寸。
             float density = target.getResources().getDisplayMetrics().density; // 以宿主当前窗口密度换算所有留白。
-            BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 共用文字气泡的尾侧留位及组间距离。
-            if (box == null) return NONE; // 位置或密度无效时保持两层原样。
+            BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 只复用普通气泡的上下组间距，避免重复套用正文内距。
+            if (box == null) return NONE; // 位置或密度无效时保持所有层原样。
+            int edge = Math.max(1, Math.round(6f * density)); // 外层主体两侧各留六个密度像素，容纳圆角而不挤占内卡。
+            int left = outgoing ? edge : Math.round(12f * density); // 接收侧在物理左边另留半个常规圆角给尾部。
+            int right = outgoing ? Math.round(12f * density) : edge; // 发送侧仅镜像尾部留位，不镜像引用竖标。
+            int vertical = Math.max(1, Math.round(5f * density)); // 外层顶部和内容层底部各留五个密度像素。
             int source = outgoing && !night ? 0xFF176CA5 : BubbleTheme.color(outgoing, night); // 新底板以深蓝作为日间发送基色，为 TIM 白字选择深底。
             int fill = HostPalette.fill(outgoing, night, source); // 跟随宿主日夜配色，不探测原生文字颜色。
             Drawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position); // 按分组创建独立的经典外层气泡。
             LayerDrawable frame = new LayerDrawable(new Drawable[]{bubble}); // 用单层承载外侧间距，避免改变父布局参数。
             frame.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只内缩上下空隙，正文留白由外层控件承担。
-            Skin outer = new Skin(target, frame); // 先记录选择容器的原背景和内距。
-            Skin inner = replaceable(card) ? new Skin(card, panel(outgoing, night, density)) : null; // 内卡已有交互背景时原样保留其反馈和内距。
-            undo = () -> { // 清理仅捕获弱持有控件的快照。
-                try { // 先撤销内卡装饰，不触碰原生监听器。
-                    if (inner != null) inner.restore(); // 跳过从未接管的内卡。
-                } finally { // 内卡恢复异常不得阻断外层清理。
-                    outer.restore(); // 按背景对象归属交还选择容器。
-                }
+            Skin outer = new Skin(target, replaceable(target) ? frame : null); // 着色或有状态的宿主外底原样保留，仍可独立收紧内距。
+            Skin inner = new Skin(card, replaceable(card) ? panel(outgoing, night, density) : null); // 内卡原生涟漪不替换，也不再因此缺失竖标。
+            Skin body = new Skin(content, null); // 内容层只调整内距，不替换其背景或内部视图。
+            Stripe stripe = new Stripe(card, outgoing, night, density); // 两个方向都使用同一条物理左边界，独立于底图和布局方向。
+            undo = () -> { // 只捕获弱持有控件的清理对象，按写入逆序逐层恢复。
+                stripe.run(); // 先解除尺寸监听并只移除本次竖标。
+                body.restore(); // 交还内容层原有四边留白和方向模式。
+                inner.restore(); // 还原宿主内卡外距、背景和内距。
+                outer.restore(); // 最后恢复选择容器，时间和昵称应已由绑定端撤销。
             };
-            outer.apply(target); // 先设置背景，防止其默认内距覆盖后续的测量值。
-            target.setPadding(box.left, box.top, box.right, box.bottom); // 按物理方向一次写入正文、尾侧与组间留白。
-            if (inner != null) { // 仅给普通底板增加强调线及按压涟漪。
-                int start = Math.max(card.getPaddingStart(), Math.round(8f * density)); // 确保原文不会压住强调线，也不缩小已有起始留白。
-                int end = card.getPaddingEnd(); // 原样保留内卡另一端的布局空间。
-                inner.apply(card); // 仅替换背景，不改变点击、长按、前景及子视图。
-                card.setPaddingRelative(start, inner.top, end, inner.bottom); // 按文字起始方向留线宽，保留原上下空间。
-            }
-            Notice.REPLY.log(inner == null ? "已设置引用外气泡，保留内卡原有交互样式。" : "已设置引用外气泡和带按压反馈的内卡。"); // 完成写入后再说明实际接管范围。
-            return undo; // 交付本次实际接管的各层恢复操作。
+            outer.apply(target); // 先设置可替换的背景，防止其默认内距覆盖后续测量值。
+            outer.pad(target, left, box.insetTop + vertical, right, box.insetBottom + edge); // 分组间隙只计一次，底部留六个密度像素供时间定位。
+            inner.apply(card); // 沿用原点击、长按、前景和选区，仅给普通底图补按压反馈。
+            inner.pad(card, 0, 0, 0, 0); // 清掉夹层重复空白，竖标净空只由下一层提供。
+            inner.compact(card, right, Math.max(1, Math.round(3f * density))); // 保留靠尾一侧安全区，引用与下方回复只隔三个密度像素。
+            body.pad(content, Math.round(8f * density), edge, edge, vertical); // 物理左边容纳三 dp 宽的竖标与间隙，保留宿主右上角图标专用留位。
+            stripe.attach(card); // 最后安装非触摸图形，背景和子控件绘制都不会吞掉竖标。
+            if (outer.installed == null || inner.installed == null) Notice.SKIN.log("引用保留宿主动态背景，已单独应用紧凑间距并挂接左标。"); // 说明保留皮肤时仍执行的操作。
+            else Notice.REPLY.log("引用已应用紧凑气泡和内卡，左标等待实际绘制。"); // 登记成功不等于已经出现在屏幕上。
+            return undo; // 交付本次所有层的恢复操作。
         } catch (RuntimeException | LinkageError error) { // 任一层写入失败都不能遗留另一层的半成品。
             undo.run(); // 按归属恢复已经接管的部分。
             warn(error); // 对宿主接口差异只输出脱敏提示。
@@ -199,17 +211,18 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         if (!replyTarget(outer)) return null; // 先确认外气泡类型和编号，再进入其子树。
         View card = outer.findViewById(CARD_ID); // 不在整行其他组件内寻找替代卡片。
         if (!(card instanceof ViewGroup) || card.getParent() != outer) return null; // 排除嵌套引用、脱离容器的旧卡及错误父级。
-        return matches(card, CARD_ID, "com.tencent.mobileqq.aio.msglist.holder.component.reply.ReplyTextRelativeLayout") ? card : null; // 完整类型和编号都成立才交付原生内卡。
+        if (!matches(card, CARD_ID, "com.tencent.mobileqq.aio.msglist.holder.component.reply.ReplyTextRelativeLayout")) return null; // 两条原生创建路径都必须使用同一内卡类型。
+        View content = card.findViewById(CONTENT_ID); // 只用已知编号找到宿主实际设置四边留白的容器。
+        return content instanceof RelativeLayout && content.getParent() == card ? card : null; // 未知布局不冒险覆盖点击区域或预留时间行。
     }
 
-    private static boolean allowReply(View outer) { // 识别和写入共用外层保护条件，避免在选择状态下追加留白。
-        if (replaceable(outer)) return true; // 普通静态背景可以继续换肤。
-        Notice.PROTECTED.log("引用外层处于交互态或带动态背景、着色，保留原布局。"); // 不记录具体选中内容或会话。
-        return false; // 保留宿主现有的两层背景和内距。
+    private static boolean allowReply(View outer) { // 选择层和原文内卡分别保护交互状态，背景是否可换另作判断。
+        if (outer.isEnabled() && !outer.isSelected() && !outer.isActivated() && !outer.isPressed()) return true; // 允许保留动态皮肤的空闲卡片独立显示左标。
+        Notice.PROTECTED.log("引用控件禁用、选中、激活或按压中，暂不改动布局。"); // 只报告保护原因，不读取选择内容。
+        return false; // 避免当前交互的触摸边界发生变化。
     }
 
-    private static boolean replaceable(View view) { // 不拆除宿主的选择器、涟漪、动态着色和过渡效果。
-        if (!view.isEnabled() || view.isSelected() || view.isActivated() || view.isPressed()) return false; // 不覆盖当前禁用、选择、激活或按压反馈。
+    private static boolean replaceable(View view) { // 只对已通过交互检查的视图判断能否替换背景。
         if (view.getBackgroundTintList() != null || view.getBackgroundTintMode() != null) return false; // 不清空着色规则，也不让新底图继承未知混合方式。
         Drawable background = view.getBackground(); // 只检查背景属性，不访问文字、图片或标签。
         return background == null || (!(background instanceof RippleDrawable) && !background.isStateful() && background.getColorFilter() == null && background.getAlpha() == 255); // 保留状态图、滤镜及正在淡入淡出的底板。
@@ -219,20 +232,69 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         GradientDrawable base = new GradientDrawable(); // 为每条引用创建独立柔色底。
         base.setColor(night ? 0x16FFFFFF : outgoing ? 0x16000000 : 0x142A87C5); // 夜间微亮、日间发送微暗、日间接收微蓝，保留原字色对比。
         base.setCornerRadius(6f * density); // 内卡圆角小于外层，区分引用和当前回复。
-        int width = Math.max(1, Math.round(3f * density)); // 强调线在低密度下至少占一个像素。
-        GradientDrawable bar = new GradientDrawable(); // 单独绘制起始侧色条而不在正文上叠加遮罩。
-        bar.setColor(outgoing ? 0xFFABF0CC : night ? 0xFF81C8FF : 0xFF2784BC); // 发送用浅绿，接收按夜间亮度调整蓝色。
-        bar.setCornerRadius(width * .5f); // 将强调线两端收成圆头。
-        LayerDrawable layers = new LayerDrawable(new Drawable[]{base, bar}); // 将强调线绘制在柔色底板之上。
-        layers.setLayerWidth(1, width); // 只固定色条宽度，不影响卡片测量宽度。
-        layers.setLayerGravity(1, Gravity.START | Gravity.FILL_VERTICAL); // 让色条与相对内距同向，随多行内容自动增高。
-        return new RippleDrawable(ColorStateList.valueOf(night || outgoing ? 0x26FFFFFF : 0x202787BC), layers, null); // 沿用宿主按压事件提供反馈，不注册点击监听。
+        return new RippleDrawable(ColorStateList.valueOf(night || outgoing ? 0x26FFFFFF : 0x202787BC), base, null); // 仅使用柔色底响应原生按压，竖标不再受涟漪或着色影响。
     }
 
-    private static final class Skin { // 每层只保存接管的背景与原始内距语义，不改宿主着色。
+    private static final class Stripe extends GradientDrawable implements View.OnLayoutChangeListener, Runnable { // 只在原卡覆盖层绘制，不添加子控件或触摸监听。
+        private final WeakReference<View> owner; // 解绑句柄不保活列表或内卡。
+        private final int width; // 各次重排复用同一物理线宽。
+        private final boolean outgoing; // 只用于分开报告收发两侧首次绘制，不改变横坐标。
+
+        Stripe(View card, boolean outgoing, boolean night, float density) { // 按当前主题和方向为本次绑定单独着色。
+            owner = new WeakReference<>(card); // 仅允许绑定的内卡更新和移除本次图形。
+            this.outgoing = outgoing; // 记录本次色条使用的收发方向。
+            width = Math.max(1, Math.round(3f * density)); // 竖标宽三 dp，低密度下也保留一个像素。
+            setColor(outgoing ? 0xFFA9F5D2 : night ? 0xFF81C8FF : 0xFF1D78AF); // 深绿或深蓝发送底用亮薄荷色，接收底按昼夜选蓝色。
+            setCornerRadius(width * .5f); // 两端使用圆头，不裁剪宿主内容。
+        }
+
+        void attach(View card) { // 同时支持已经测量和等待首次布局的内卡。
+            card.addOnLayoutChangeListener(this); // 原生二次排版或多行高度变化时同步更新边界。
+            resize(card); // 同尺寸复用可能不再触发布局回调，先按当前尺寸定位。
+            card.getOverlay().add(this); // 在全部子视图之上画窄条，不依赖原生底图的具体类型。
+        }
+
+        private void resize(View card) { // 覆盖层使用卡片自身坐标，不使用相对起始方向或气泡尾侧。
+            setBounds(0, 0, Math.min(width, card.getWidth()), card.getHeight()); // 物理左边从零开始，未布局时为空，实测后延伸到卡底。
+        }
+
+        @Override // 宿主重排只更新现有图形，不在回调里改内距或请求新布局。
+        public void onLayoutChange(View view, int l, int t, int r, int b, int ol, int ot, int or, int ob) { // 不缓存任何行坐标。
+            if (owner.get() == view) resize(view); // 清理后即使还有排队的旧通知也不会重新挂接。
+        }
+
+        @Override // 区分挂接成功与非空竖标实际进入绘制流程。
+        public void draw(Canvas canvas) { // 不采集背景或画布上的任何内容。
+            if (getBounds().isEmpty() || owner.get() == null) return; // 空边界或已失效的图形不绘制、不报告。
+            super.draw(canvas); // 在当前内卡的物理左缘绘制整高圆头色条。
+            if (outgoing) Notice.SENT_LINE.log("发送引用左侧竖标已完成首次绘制。"); // 发送侧独立去重，便于排查仅单边缺失。
+            else Notice.RECEIVED_LINE.log("接收引用左侧竖标已完成首次绘制。"); // 接收侧首次绘制不代替发送侧验收。
+        }
+
+        @Override // 只清理本次注册的监听器和图形，绝不清空整个覆盖层。
+        public void run() { // 先使迟到回调失效，再移除宿主引用。
+            View card = owner.get(); // 只在撤销期间短暂持有原内卡。
+            owner.clear(); // 重复调用本句柄不影响后续绑定。
+            if (card == null) return; // 宿主行已回收时没有可清理目标。
+            try { // 分开处理监听和图形，任一失败都不阻断后续尺寸恢复。
+                try { // 不解绑宿主自己的布局监听。
+                    card.removeOnLayoutChangeListener(this); // 阻止重用后的布局再次调整旧标线。
+                } finally { // 即使宿主拒绝解除监听，也要尝试移除图形。
+                    card.getOverlay().remove(this); // 不触碰时间、选区或其他覆盖物。
+                }
+            } catch (RuntimeException | LinkageError error) { // 宿主实现异常不妨碍剩余快照恢复。
+                warn(error); // 仅输出异常类型。
+            }
+        }
+    }
+
+    private static final class Skin { // 各层独立恢复背景和内距，仅直属内卡另有外距快照。
         private final WeakReference<View> owner; // 行回收后无需由清理函数继续保留控件。
         private final Drawable before; // 保存原背景本身，包括原有的交互状态图层。
-        private final Drawable installed; // 用本次新背景的身份防止过期清理覆盖新样式。
+        private final Drawable installed; // 空值表示保留原生背景，只接管本次明确写入的间距。
+        private Rect applied; // 物理内距写入值与原值分开保留，避免宿主后续改距被回滚。
+        private LinearLayout.LayoutParams priorMargins; // 仅在调整内卡外距时保存原参数及其方向语义。
+        private LinearLayout.LayoutParams compactMargins; // 独立的参数副本作为本次外距改动的归属标记。
         private final boolean relative; // 区分逻辑起止内距和物理左右内距。
         private final int first; // 保存原起始或左侧内距。
         private final int top; // 保存原上内距，避免重复绑定累加空白。
@@ -251,19 +313,44 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         }
 
         void apply(View view) { // 只在绑定调用栈内强引用当前控件。
-            view.setBackground(installed); // 只安装本层独有的背景，不修改旧背景或着色属性。
+            if (installed != null) view.setBackground(installed); // 不拆宿主选择器、涟漪、动态着色或过渡底图。
+        }
+
+        void pad(View view, int left, int top, int right, int bottom) { // 只用物理左右，避免系统文字方向翻转左标留位。
+            applied = new Rect(left, top, right, bottom); // 写入前记录本层计划值，供恢复时核对实际所有权。
+            view.setPadding(left, top, right, bottom); // 用绝对值消除三层原始内距的重复叠加。
+        }
+
+        void compact(View card, int right, int gap) { // 仅调整引用内卡与直属选择容器之间的间隔。
+            if (!(card.getLayoutParams() instanceof LinearLayout.LayoutParams params)) return; // 不猜测其他容器的参数结构。
+            priorMargins = params; // 留存宿主参数本身，不原地修改共享或复用对象。
+            compactMargins = new LinearLayout.LayoutParams(params); // 复制宽高、权重和对齐规则，仅重设外距。
+            compactMargins.setMargins(0, 0, right, gap); // TIM 会强制把内卡右边扩至外层右缘减右外距，必须显式保留该侧安全区。
+            if (params.isMarginRelative()) { // 若皮肤指定了相对外距，防止方向解析时覆盖新的物理右边界。
+                boolean rtl = card.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL; // 只在转换相对参数时参考布局方向。
+                compactMargins.setMarginStart(rtl ? right : 0); // 在右向布局中让起始外距承担右侧留位。
+                compactMargins.setMarginEnd(rtl ? 0 : right); // 在左向布局中让结束外距承担右侧留位。
+            }
+            card.setLayoutParams(compactMargins); // 一次提交内卡四边外距，不改整行或其他子控件参数。
         }
 
         void restore() { // 每层独立恢复，内卡失效不妨碍外层恢复。
             View view = owner.get(); // 取出仍然存活的原控件。
-            if (view == null) return; // 控件已被回收时无需操作。
-            try { // 隔离宿主自定义背景或边距实现的异常。
-                if (view.getBackground() != installed) return; // 已被宿主替换或已清理时不重复写入。
-                try { // 宿主恢复旧背景时可能同时写入默认边距。
-                    view.setBackground(before); // 原样交还宿主的背景对象。
-                } finally { // 即使背景设置中途失败，也尝试恢复本次改过的内距。
-                    Drawable current = view.getBackground(); // 重新确认没有其他样式在恢复期间接管。
-                    if (current == before || current == installed) { // 不覆盖第三方已换图后的布局。
+            owner.clear(); // 旧句柄重复调用时不按相同像素值误撤销后续绑定。
+            if (view == null) return; // 控件回收时无需操作。
+            try { // 外距与背景独立核验，皮肤换图也不能遗留本次外距对象。
+                if (compactMargins != null && view.getLayoutParams() == compactMargins) view.setLayoutParams(priorMargins); // 父级替换过参数时不回写旧对象。
+            } catch (RuntimeException | LinkageError error) { // 外距恢复失败仍继续恢复背景和内距。
+                warn(error); // 不记录布局对象或异常正文。
+            }
+            try { // 分开判断对背景和内距的所有权。
+                boolean owns = installed != null && view.getBackground() == installed; // 保留动态底图的层不执行背景写回。
+                boolean same = applied != null && !view.isPaddingRelative() && applied.left == view.getPaddingLeft() && applied.top == view.getPaddingTop() && applied.right == view.getPaddingRight() && applied.bottom == view.getPaddingBottom(); // 只认本次写下的完整四边，宿主已重新排版则让出内距。
+                try { // 恢复旧背景时可能同时应用其默认内距。
+                    if (owns) view.setBackground(before); // 不覆盖后来接管的宿主皮肤或新绑定。
+                } finally { // 背景设置异常也尝试恢复已确认归属的内距。
+                    Drawable current = view.getBackground(); // 重新核对回调期间是否有其他样式接管。
+                    if ((same || (owns && applied == null)) && (!owns || current == before || current == installed)) { // 支持不换底图的内容层以及换图后尚未写内距的失败路径。
                         if (relative) view.setPaddingRelative(first, top, last, bottom); // 恢复原先随布局方向变化的内距。
                         else view.setPadding(first, top, last, bottom); // 固定左右的控件仍按物理方向恢复。
                     }
@@ -275,7 +362,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
     }
 
     private enum Notice { // 由主线程按诊断原因去重，不保留任何行、组件或消息。
-        NO_REPLY, NO_PHOTO, NO_VIDEO, PROTECTED, REPLY, PHOTO, VIDEO, ERROR; // 查找失败、保护、实际写入与异常分别只报首次。
+        NO_REPLY, NO_PHOTO, NO_VIDEO, PROTECTED, REPLY, SKIN, SENT_LINE, RECEIVED_LINE, PHOTO, VIDEO, ERROR; // 分开报告布局保护、皮肤保留、两侧绘制和异常。
         private boolean sent; // 限制当前类别的输出，不阻止后续绑定继续尝试。
 
         void log(String text) { // 只接收固定说明或异常类别。

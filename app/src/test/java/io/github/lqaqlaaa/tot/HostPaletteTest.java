@@ -59,4 +59,19 @@ public class HostPaletteTest { // 不依赖 TIM 进程、控件或 Android 颜�
         assertEquals(0xFFFFFFFF, HostPalette.standardFill(false, false, 0xFFFFFFFF)); // 切回浅色不得缓存夜间状态。
         assertEquals(0xFF2B5278, HostPalette.standardFill(true, true, 0xFF508FFF)); // 原厂发送侧蓝底继续适配。
     }
+
+    @Test // 用 TIM 4.1.0 默认资源和 tim_night_config.json 的原色对照普通气泡与引用外底。
+    public void tim410StandardFillsMatchRepliesAcrossThemeChanges() { // 同时检验换肤后取得新底图和复用旧原底的情况。
+        for (boolean night : new boolean[]{false, true, false, true}) { // 连续切换日、夜、日、夜，让两套原底都经历一次往返。
+            int replyIn = HostPalette.fill(false, night, BubbleTheme.color(false, night)); // 按 MediaStyle.reply 的接收路径计算引用底色。
+            int replyOutBase = night ? BubbleTheme.color(true, true) : 0xFF176CA5; // 发送引用夜间用主题色，日间用适配白字的深蓝基底。
+            int replyOut = HostPalette.fill(true, night, replyOutBase); // 通过引用使用的通用选色函数取得发送对照色。
+            assertEquals(night ? 0xFF182533 : 0xFFFFFFFF, replyIn); // 锁定接收引用的夜间蓝灰和日间白色，防止两条路径一起偏色。
+            assertEquals(night ? 0xFF2B5278 : 0xFF23734B, replyOut); // 锁定发送引用的夜间深蓝和日间深绿。
+            assertEquals(replyIn, HostPalette.standardFill(false, night, 0xFFFFFFFF)); // 复用日间接收白底时，切夜和切回均应与引用同色。
+            assertEquals(night ? replyIn : 0x1AFFFFFF, HostPalette.standardFill(false, night, 0x1AFFFFFF)); // 夜间接收叠色应匹配引用，日间复用时保留半透明原底。
+            assertEquals(replyOut, HostPalette.standardFill(true, night, 0xFF508FFF)); // 复用日间发送蓝底时，按当前主题匹配引用。
+            assertEquals(replyOut, HostPalette.standardFill(true, night, 0xFF314A77)); // 复用夜间发送深蓝底时，切回日间也应恢复引用深绿。
+        }
+    }
 }

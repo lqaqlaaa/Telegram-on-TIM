@@ -13,11 +13,12 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
     final View target; // 当前承载底图的正文或中间容器。
     final View text; // 实际提供排版的文字视图。
     final BubblePosition position; // 记录与当前轮廓一致的分组边缘。
-    final BubbleLayout box; // 以物理内缩计算实际背景高度。
-    private final Runnable restore; // 同一控件再次绑定前执行一次逆操作。
+    final BubbleLayout box; // 空值仅跟踪宿主视图，非空才按模块内缩计算高度。
+    private final Runnable restore; // 只观察原生文字时没有气泡与字号需要撤销。
 
-    TextBinding(Object content, View target, View text, BubblePosition position, BubbleLayout box, Runnable restore) { // 只在字号、内距和背景全部写入成功后登记。
-        this.target = target; // 保留本次实际画底的视图。
+    TextBinding(Object content, View target, View text, BubblePosition position, BubbleLayout box, Runnable restore) { // 主动排版或保留宿主样式都要关联本轮行对象，避免时间与头像丢失。
+        if ((box == null) != (restore == null)) throw new IllegalArgumentException(); // 改过气泡必须提供恢复操作，只观察时不能改回旧样式。
+        this.target = target; // 保存已校验的正文或其直接容器，不持有消息对象。
         this.text = text; // 区分正文与中间容器。
         this.position = position; // 诊断按当前消息组位置去重。
         this.box = box; // 保存本次布局的绝对尺寸。
@@ -60,7 +61,7 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
             try { // 隔离行级清理异常，保证基础布局始终有机会恢复。
                 ChatRows.resetText(old); // 只交付旧绑定，不保存消息行对象。
             } finally { // 释放行级调整之后再还原本轮文字属性。
-                old.restore.run(); // 恢复字号、行距、尺寸及仍属于本模块的背景和内距。
+                if (old.restore != null) old.restore.run(); // 仅在本轮实际改过排版时恢复对应属性。
             }
         }
     }
@@ -88,6 +89,7 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
 
     @Override // 监听布局完成，不把成功赋值当作屏幕测量。
     public void onLayoutChange(View view, int left, int top, int right, int bottom, int oldLeft, int oldTop, int oldRight, int oldBottom) { // 不收集文本和发送者。
+        if (box == null) return; // 原生底图未被替换，不能按模块留白报告气泡几何。
         int flag = 1 << position.ordinal(); // 每个分组位置只用一个诊断位。
         if ((measured & flag) != 0 || bottom <= top || view.getVisibility() != View.VISIBLE) return; // 过滤空布局和重复滚动。
         int visible = bottom - top - box.insetTop - box.insetBottom; // 扣除透明上下边缘后才是气泡高度。

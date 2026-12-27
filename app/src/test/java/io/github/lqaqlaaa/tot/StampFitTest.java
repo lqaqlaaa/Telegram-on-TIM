@@ -116,4 +116,44 @@ public class StampFitTest { // 所有输入均为人工构造的像素，不需�
         assertFalse(fit.reservedForBody(75, 30, 25, -1)); // 不接受负的正文高度要求。
         assertFalse(fit.reservedForBody(Integer.MAX_VALUE, 30, 25, Integer.MAX_VALUE)); // 最大需求也不能和留白相加回绕后误通过。
     }
+
+    @Test // 旧的普通媒体宽度门槛是五十二，圆底本身只有四十像素。
+    public void mediaTrimsOnlySoftInsetsAndRecovers() { // 同一图形先遇未布局，再经历窄、宽两次真实测量。
+        assertEquals(-1, StampFit.mediaInset(0, 40, 6, 6)); // 首帧没有尺寸时不得产生错误坐标。
+        assertEquals(-1, StampFit.mediaInset(39, 40, 6, 6)); // 连图形都放不下时交给更紧凑的字框。
+        assertEquals(0, StampFit.mediaInset(40, 40, 6, 6)); // 刚好放下全部五个字符及其底板。
+        assertEquals(5, StampFit.mediaInset(51, 40, 6, 6)); // 只比旧门槛窄一像素也不再丢时间。
+        assertEquals(6, StampFit.mediaInset(200, 40, 6, 6)); // 尺寸恢复后重新贴近右下，不沿用紧凑位置。
+        assertEquals(3, StampFit.mediaInset(24, 18, 6, 6)); // 矮表情仅收紧上下软边距。
+        assertEquals(1, StampFit.mediaInset(24, 22, 6, 6)); // 紧凑档按自身实际字框重新分配两侧空白。
+    }
+
+    @Test // 视频长宽变化时控制区与普通装饰边距不能同样收缩。
+    public void videoControlsAndInvalidMediaStayProtected() { // 十八像素时间底板下方完整保留二十八像素。
+        assertEquals(28, StampFit.mediaInset(46, 18, 6, 28)); // 可只省去上方留白，不能压低时间。
+        assertEquals(-1, StampFit.mediaInset(45, 18, 6, 28)); // 少一像素须继续尝试更小的时间底板或跳过。
+        assertEquals(-1, StampFit.mediaInset(46, 0, 6, 28)); // 未测量的标签不算成功。
+        assertEquals(-1, StampFit.mediaInset(46, 18, -1, 28)); // 负边缘不能成为定位依据。
+        assertEquals(-1, StampFit.mediaInset(46, 18, 6, Integer.MAX_VALUE)); // 极大控制区不能因加法溢出而放行。
+    }
+
+    @Test // 验证换角时只跳过与按钮真正相交的位置。
+    public void mediaButtonsRejectEvenOnePixelOverlap() { // 在同一父级中横向或纵向相切均可安全画下。
+        assertFalse(StampFit.overlaps(60, 12, 30, 14, 90, 10, 98, 28)); // 按钮始于时间右边界。
+        assertFalse(StampFit.overlaps(60, 12, 30, 14, 61, 26, 98, 28)); // 按钮始于时间下边界。
+        assertTrue(StampFit.overlaps(60, 12, 30, 14, 89, 25, 98, 28)); // 右下角重合一个像素也应换角。
+        assertTrue(StampFit.overlaps(-2, -1, 30, 14, 0, 0, 12, 10)); // 嵌套视图滚动后原点可以为负。
+    }
+
+    @Test // 引用优先采用实际同行净距，只在下方确实欠缺时补差值。
+    public void replyUsesExistingWhitespaceBeforePadding() { // 时间起点一百五十二，绝对底带需求二十五。
+        assertTrue(fit.beside(200, 146)); // 整个子项靠左时不用预留独立时间行。
+        assertFalse(fit.beside(200, 147)); // 净距少一像素仍需检查实际末行或下方净空。
+        assertFalse(fit.beside(59, 1)); // 窄于完整时间时不能把右侧空间当作可用。
+        assertEquals(6, fit.replyBottom(100, 6, 75)); // 已有足够底部空白不改下内距。
+        assertEquals(7, fit.replyBottom(100, 6, 76)); // 只差一像素时只加一像素。
+        assertEquals(7, fit.replyBottom(101, 7, 76)); // 重排后不再叠加。
+        assertEquals(-1, fit.replyBottom(100, 6, 95)); // 内容已经越过原有内距时不能挤占正文。
+        assertEquals(-1, fit.replyBottom(0x00FFFFFF, 0, 0x00FFFFFF)); // 接近测量极限时不得计算出更高的容器。
+    }
 }

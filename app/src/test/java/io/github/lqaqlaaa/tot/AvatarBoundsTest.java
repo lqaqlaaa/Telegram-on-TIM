@@ -46,4 +46,49 @@ public class AvatarBoundsTest { // 所有输入均使用列表局部的整像素
         assertEquals(0L, AvatarBounds.top(min, max, min, max, max)); // 整个坐标范围参与裁剪时不需要计算会溢出的区间长度。
         assertEquals(max - 1L, AvatarBounds.top(max - 1, max, min, max, 1)); // 最后一像素仍然可见。
     }
+
+    @Test // 头像高于单行文字时，不能再把短气泡当成整组无效。
+    public void shortBubbleUsesOnlyItsOwnTopSpace() { // 先扣除背景内缩再用本行上留白补齐高度。
+        assertEquals(2L, AvatarBounds.anchor(0, 6, 42, 0, 120, 40)); // 可借四像素，头像底部准确贴在四十二。
+        assertEquals(4L, AvatarBounds.anchor(4, 6, 42, 0, 120, 40)); // 上一条结束在四，只允许借两像素。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.anchor(0, 6, 42, 42, 120, 40)); // 组尾离屏时不能靠上留白重新出现。
+        assertEquals(0L, AvatarBounds.anchor(Integer.MIN_VALUE, 1, Integer.MAX_VALUE, 0, Integer.MAX_VALUE, Integer.MAX_VALUE)); // 大跨度短组减法不回绕。
+    }
+
+    @Test // 连续收信中，组尾未进入视口时保留边缘跟随。
+    public void tracksActualBubbleEdgeWithoutRejectingPartialVisibility() { // 模拟组首、组尾跨越两端裁剪的滚动序列。
+        assertEquals(179L, AvatarBounds.anchor(170, 179, 312, 20, 180, 40)); // 刚从底部进入时只露一像素。
+        assertEquals(140L, AvatarBounds.anchor(30, 35, 212, 20, 180, 40)); // 末条底边在屏外时吸底。
+        assertEquals(135L, AvatarBounds.anchor(-7, -2, 175, 20, 180, 40)); // 末条进入后跟随底图而非整行外距。
+        assertEquals(-19L, AvatarBounds.anchor(-161, -156, 21, 20, 180, 40)); // 将从顶部离开时仍保留一像素。
+    }
+
+    @Test // 多张候选照片分别计算原生可达位置，不以候选数拒绝整组。
+    public void prefersReachableTailAndRetainsSafeFallback() { // 同一目标落在不同父槽时优先使用可直接命中的末行。
+        long y = AvatarBounds.anchor(0, 4, 172, 0, 200, 40); // 目标顶部应在一百三十二。
+        assertEquals(40L, AvatarBounds.nearest(y, 0, 40)); // 组首即使不能跨行也能移到本行底部。
+        assertEquals(132L, AvatarBounds.nearest(y, 80, 140)); // 末行原生控件可精确到达组尾。
+        assertEquals(-19L, AvatarBounds.nearest(-19, -120, 0)); // 局部可见不能被强制夹回视口顶部。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.nearest(y, 41, 40)); // 父级可用范围不足时拒绝制造点击区域。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.nearest(AvatarBounds.HIDDEN, 0, 40)); // 隐藏标志不能转成可见坐标。
+    }
+
+    @Test // 未知模板、重叠和单侧接边不能导致跨组借头像。
+    public void limitsAmbiguityToAdjacentPair() { // 分别验证重叠处断开及后续行仍可连接。
+        assertEquals(false, AvatarBounds.joins(BubblePosition.HEAD, BubblePosition.MID, 90, 89)); // 换位中的两条不连。
+        assertEquals(true, AvatarBounds.joins(BubblePosition.MID, BubblePosition.TAIL, 140, 140)); // 后面一段仍能吸底。
+        assertEquals(true, AvatarBounds.joins(BubblePosition.HEAD, BubblePosition.TAIL, 40, 42)); // 正常外间距不影响原生分组。
+        assertEquals(false, AvatarBounds.joins(BubblePosition.SINGLE, BubblePosition.TAIL, 40, 40)); // 上行未确认下接。
+        assertEquals(false, AvatarBounds.joins(BubblePosition.HEAD, null, 40, 40)); // 未登记行必须占据分界位置。
+    }
+
+    @Test // 头像跨过两行时，两段触控共同覆盖可见部分即可。
+    public void dividesVisibleHitAreaWithoutBridgingGaps() { // 热区起点和终点都已按视口裁剪。
+        int next = AvatarBounds.coveredUntil(85, 125, 20, 100); // 上半段落到第一行。
+        assertEquals(100, next); // 第一行只接管十五像素。
+        assertEquals(125, AvatarBounds.coveredUntil(next, 125, 100, 180)); // 连续的第二行补齐余下二十五像素。
+        assertEquals(100, AvatarBounds.coveredUntil(next, 125, 101, 180)); // 存在一像素未覆盖时不能声称可完整转交。
+        assertEquals(100, AvatarBounds.coveredUntil(next, 125, 100, 100)); // 空行不得扩张热区。
+        assertEquals(21, AvatarBounds.coveredUntil(20, 21, -30, 40)); // 屏幕上方仅露一像素时不转交屏外手势。
+    }
 }
