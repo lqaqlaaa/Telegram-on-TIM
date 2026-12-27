@@ -178,12 +178,18 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
             restoreOffset(); // 先按所有权恢复旧状态。
             carrier = next; // 以下几何统一采用当前独立外槽。
         }
-        if (!avatar.isEnabled() || carrier.hasFocus() || (avatar.isPressed() && gesture == null)) return false; // 原位按压及键盘焦点期间不迁移节点。
-        if (Build.VERSION.SDK_INT >= 29 && layer.access != null && layer.access.isEnabled()) { // 跨行只在 Android 10 以上开放，普通辅助服务不等于读屏触摸探索。
+        if (carrier.getTranslationX() != writtenX || carrier.getTranslationY() != writtenY) return false; // 宿主已接管任一轴时不冻结旧位置，也不覆盖新位移。
+        boolean assistFocus = false; // 未启用辅助服务时无需逐帧再查询头像内部节点。
+        if (Build.VERSION.SDK_INT >= 29 && layer.access != null && layer.access.isEnabled()) { // 只在可跨行的平台检查辅助焦点，不把服务总开关当成焦点。
             View photo = avatar.findViewById(0x7f09023a); // 仅核对头像分支，不访问服务列表或聊天内容。
-            if (avatar.isAccessibilityFocused() || carrier.isAccessibilityFocused() || (photo != null && photo.isAccessibilityFocused())) return false; // 已取得辅助焦点的原生控件不得被移出屏幕。
+            assistFocus = avatar.isAccessibilityFocused() || carrier.isAccessibilityFocused() || (photo != null && photo.isAccessibilityFocused()); // 图片、外框和随动父槽任一获焦都要保护。
         }
-        if (carrier.getTranslationX() != writtenX || carrier.getTranslationY() != writtenY) return false; // 不争用宿主写入的位移。
+        AvatarBounds.Motion motion = AvatarBounds.motion(writtenX, writtenY, avatar.isPressed() && gesture == null, carrier.hasFocus(), assistFocus); // 已转交的跨行手势不算原位按压。
+        if (motion != AvatarBounds.Motion.FOLLOW) { // 在拒绝迁移时同时决定帧尾动作，避免辅助焦点和键盘焦点走不同路径。
+            placed = motion == AvatarBounds.Motion.HOLD; // 仅保留本模块已有的行内纵移；屏外停放的控件必须归位。
+            return false; // 焦点或原生按压结束后，下一帧自然恢复常规测量。
+        }
+        if (!avatar.isEnabled()) return false; // 不为已停用的头像设置新的绘制或触控位置。
         int height = avatar.getHeight(); // 以真实触摸外框而非图片内容计算高度。
         low = itemTop; // 真实控件必须在直接子项范围内。
         high = itemBottom - height; // 预留完整热区，视口边缘仍由列表裁剪。
@@ -507,7 +513,6 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
                 if (!b.hasPhoto()) continue; // 隐藏、未加载或已换父的头像不提供图像。
                 if (!b.measure()) { // 焦点、按压、动画或原有代理使分支不能安全迁移。
                     separate = true; // 只在当前组保留各自入口，其他组照常随动。
-                    if (b.carrier != null && b.writtenX == 0f && b.writtenY != 0f && (b.avatar.isPressed() || b.carrier.hasFocus())) b.placed = true; // 原生按压期间保持当前位置，避免长按中途跳走。
                     continue; // 其他行仍可移动自己独立的头像。
                 }
                 long y = AvatarBounds.anchor(first.itemTop, first.bubbleTop, bottom, viewport.top, viewport.bottom, b.avatar.getHeight()); // 以组尾和视口共同决定落点，允许边缘部分露出。

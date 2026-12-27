@@ -44,6 +44,28 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
         id: build # 供后续汇总区分构建失败和未启动构建。
         run: gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintDebug :app:assembleDebug # 先清理旧产物和报告，再执行三项调试任务。
 
+      - name: 标注阻断构建的 Lint 位置 # 仅在构建失败时读取现有报告，不改变 Gradle 结论。
+        if: ${{ failure() && steps.build.outcome == 'failure' }} # 测试或编译先失败时可能没有报告。
+        shell: python # 使用运行器现有标准库，无需额外权限或依赖。
+        run: | # 只报告受限的规则名、文件名与行号，不发布完整报告和源码片段。
+          import re  # 限定注解可包含的字符，拒绝控制符和命令转义。
+          from pathlib import Path  # 仅定位当前调试变体报告并取文件名。
+          from xml.etree import ElementTree  # 按结构识别阻断错误，不依赖日志排版。
+          report = Path("app/build/reports/lint-results-debug.xml")  # 对应本次 lintDebug 生成的默认报告。
+          if not report.is_file():  # 不能把无报告解读为检查通过。
+              print("::notice::未生成调试 Lint XML，请检查 Gradle 失败步骤。")  # 不改变之前的失败状态。
+          else:  # 仅解析本次清理后生成的报告。
+              issues = ElementTree.parse(report).iterfind("issue")  # 顺序提取各项检查结论。
+              for issue in issues:  # 仅发布会中断构建的错误。
+                  if issue.get("severity") not in ("Fatal", "Error"):  # 不把普通提示升级为失败。
+                      continue  # 与构建的错误级别保持一致。
+                  rule = issue.get("id", "unknown")  # 提取检查规则而非源码内容。
+                  loc = issue.find("location")  # 仅取首个位置，项目级规则可能没有具体文件。
+                  name = Path(loc.get("file", "unknown")).name if loc is not None else "unknown"  # 不暴露运行器目录。
+                  line = loc.get("line", "0") if loc is not None else "0"  # 缺少位置时用零标记。
+                  if re.fullmatch(r"[A-Za-z0-9_]+", rule) and re.fullmatch(r"[A-Za-z0-9_.-]+", name) and re.fullmatch(r"[0-9]+", line):  # 非标准标识不拼接到工作流命令。
+                      print(f"::error::Lint {rule} {name}:{line}")  # 在当前失败的作业上定位问题。
+
       - name: 汇总实际执行的测试 # 即使 Gradle 报错也尽量给出本轮测试数量。
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' }} # 跳过已取消或未进入构建的作业，不掩盖原始构建错误。
         shell: python # 用运行器自带的 Python 标准库解析 JUnit XML。
@@ -64,7 +86,7 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
               errors += int(suite.attrib["errors"])  # 累加测试错误数量。
           executed = total - skipped  # 计算实际执行数，避免全跳过时误报通过。
           summary = f"测试总数 {total}，执行 {executed}，跳过 {skipped}，失败 {failures}，错误 {errors}"  # 统一日志和摘要中的统计口径。
-          print(summary)  # 在步骤输出中显示测试统计。
+          print("::notice::" + summary)  # 将真实 JUnit 计数同步到作业注解。
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:  # 追加摘要，不覆盖已有记录。
               print(summary, file=output)  # 在工作流运行页面列出测试结果。
           if executed < 1:  # 拦截无报告、零用例或全部跳过的构建。
@@ -91,7 +113,7 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
                   raise SystemExit("Xposed 入口不是预期的 TotEntry")  # 拒绝错包和多入口产物。
           digest = hashlib.sha256(apk.read_bytes()).hexdigest()  # 对将要上传的 APK 本身计算摘要。
           result = f"{apk.name} SHA-256: {digest}"  # 将文件名和校验值绑定展示。
-          print(result)  # 在运行日志中保留文件校验值。
+          print("::notice::" + result)  # 让作业注解也能核对单个 APK 的摘要。
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:  # 将校验值附加到作业摘要。
               print(result, file=output)  # 方便下载后核对本地文件。
 

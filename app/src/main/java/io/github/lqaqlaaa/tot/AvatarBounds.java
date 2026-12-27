@@ -6,6 +6,18 @@ final class AvatarBounds { // 所有坐标都相对列表，区间包含上边�
     private AvatarBounds() { // 只提供无状态计算，滚动时不创建结果对象。
     }
 
+    enum Motion { // 区分头像跟随滚动、保持当前位置和恢复原位三种动作。
+        FOLLOW, // 无人操作头像时，允许它随列表滚动。
+        HOLD, // 交互期间保持已有的纯纵向位移。
+        RESTORE // 交互期间没有纯纵向位移时，恢复原生位置。
+    }
+
+    static Motion motion(float x, float y, boolean pressedHere, boolean keyFocus, boolean assistFocus) { // 根据头像当前位移、按压和两类焦点决定下一步动作。
+        if (!pressedHere && !keyFocus && !assistFocus) return Motion.FOLLOW; // 本头像未被按压且没有键盘或无障碍焦点时，允许继续跟随。
+        if (x == 0f && y != 0f) return Motion.HOLD; // 交互中仅有纵向位移时保持不动，避免目标在操作中跳走。
+        return Motion.RESTORE; // 交互中若存在横向位移或纵向位移为零，返回恢复原位的指令。
+    }
+
     static long top(int groupTop, int groupBottom, int visibleTop, int visibleBottom, int height) { // 返回完整头像的绘制起点，局部露出时由画布裁剪。
         int bottom = Math.min(groupBottom, visibleBottom); // 组尾未进入视口时把头像底边停在可视底部。
         if (height <= 0 || Math.max(groupTop, visibleTop) >= bottom) return HIDDEN; // 空组、空视口、仅接触边缘或无高度时不绘制。

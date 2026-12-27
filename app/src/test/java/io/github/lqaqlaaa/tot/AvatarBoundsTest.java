@@ -91,4 +91,23 @@ public class AvatarBoundsTest { // 所有输入均使用列表局部的整像素
         assertEquals(100, AvatarBounds.coveredUntil(next, 125, 100, 100)); // 空行不得扩张热区。
         assertEquals(21, AvatarBounds.coveredUntil(20, 21, -30, 40)); // 屏幕上方仅露一像素时不转交屏外手势。
     }
+
+    @Test // 只有纵向移动过的头像才需要在交互期间保持当前位置。
+    public void holdsVerticalOffsetUntilInteractionEnds() { // 分别验证三种交互来源，避免其他标志掩盖辅助焦点失效。
+        assertEquals(AvatarBounds.Motion.HOLD, AvatarBounds.motion(0f, 60f, false, false, true)); // 仅有辅助焦点时，头像保持下移六十像素的位置。
+        assertEquals(AvatarBounds.Motion.FOLLOW, AvatarBounds.motion(0f, 60f, false, false, false)); // 同一位置失去辅助焦点后应立即恢复跟随。
+        assertEquals(AvatarBounds.Motion.HOLD, AvatarBounds.motion(0f, -60f, false, false, true)); // 向上偏移同样需要保持，不能只判断正值。
+        assertEquals(AvatarBounds.Motion.HOLD, AvatarBounds.motion(0f, 60f, false, true, false)); // 仅有键盘焦点时也不能移动头像。
+        assertEquals(AvatarBounds.Motion.HOLD, AvatarBounds.motion(0f, 60f, true, false, false)); // 原生头像被按住时保留原有的冻结行为。
+    }
+
+    @Test // 屏外停放或尚未移动的头像不能因交互而冻结。
+    public void restoresParkedOrUnmovedAvatarDuringInteraction() { // 对照相同坐标下有无交互的结果，验证无交互时优先跟随。
+        assertEquals(AvatarBounds.Motion.RESTORE, AvatarBounds.motion(-2048f, 0f, false, false, true)); // 屏外头像获得辅助焦点时应撤销横向停放。
+        assertEquals(AvatarBounds.Motion.FOLLOW, AvatarBounds.motion(-2048f, 0f, false, false, false)); // 屏外头像没有交互时仍交给布局跟随。
+        assertEquals(AvatarBounds.Motion.RESTORE, AvatarBounds.motion(-2048f, 60f, false, true, false)); // 即使纵向有偏移，横向非零也不允许键盘焦点冻结位置。
+        assertEquals(AvatarBounds.Motion.RESTORE, AvatarBounds.motion(0f, 0f, true, false, false)); // 在原位按下时没有纵向位移需要保持。
+        assertEquals(AvatarBounds.Motion.RESTORE, AvatarBounds.motion(0f, 0f, false, false, true)); // 原位取得辅助焦点时也走原生恢复路径。
+        assertEquals(AvatarBounds.Motion.FOLLOW, AvatarBounds.motion(0f, 0f, false, false, false)); // 原位没有交互时允许开始跟随。
+    }
 }
