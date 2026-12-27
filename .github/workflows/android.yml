@@ -1,4 +1,4 @@
-name: Android 调试构建 # 在工作流列表中标明只生成调试包。
+name: Android 无签名构建 # 工作流只交付可由使用者自行签名的发布包。
 
 "on": # 仅允许以下三种入口触发检查。
   push: # 处理推送事件。
@@ -10,11 +10,11 @@ permissions: # 为本工作流的自动令牌指定最小仓库权限。
   contents: read # 仅读取仓库内容，不授予推送或发布权限。
 
 jobs: # 将测试、检查与产物上传放在同一个作业中。
-  debug: # 使用同一份检出和构建结果完成所有检查。
+  unsigned: # 使用同一份检出和构建结果完成所有检查。
     runs-on: ubuntu-24.04 # 固定 GitHub 托管的 Linux 镜像系列，不依赖本机工具链。
     timeout-minutes: 30 # 限制作业时间，避免解析依赖时无限等待。
     env: # 让校验与上传使用同一个精确文件路径。
-      APK_PATH: app/build/outputs/apk/debug/app-debug.apk # 只选择单应用的默认调试 APK。
+      APK_PATH: app/build/outputs/apk/release/app-release-unsigned.apk # 精确指向 AGP 的未签名发布 APK。
     steps: # 先准备工具链，再构建并验证产物。
       - name: 检出源码 # 读取触发本次检查的源码版本。
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 固定 checkout v7.0.1 的提交。
@@ -40,9 +40,9 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
           gradle-version: "8.9" # 将 AGP 8.7.3 匹配的 Gradle 版本放入执行路径。
           cache-provider: basic # 只使用基础 Gradle 缓存，不再叠加 setup-java 的缓存。
 
-      - name: 执行单元测试、Lint 和调试构建 # 独立任务尽量执行完毕，任一失败仍使本步失败。
+      - name: 执行单元测试、发布 Lint 和未签名构建 # 独立任务尽量执行完毕，任一失败仍使本步失败。
         id: build # 供后续汇总区分构建失败和未启动构建。
-        run: gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintDebug :app:assembleDebug # 先清理旧产物和报告，再执行三项调试任务。
+        run: gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintRelease :app:assembleRelease # 只对发布变体出包，调试变体仅运行 JVM 单元测试。
 
       - name: 标注阻断构建的 Lint 位置 # 仅在构建失败时读取现有报告，不改变 Gradle 结论。
         if: ${{ failure() && steps.build.outcome == 'failure' }} # 测试或编译先失败时可能没有报告。
@@ -51,9 +51,9 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
           import re  # 限定注解可包含的字符，拒绝控制符和命令转义。
           from pathlib import Path  # 仅定位当前调试变体报告并取文件名。
           from xml.etree import ElementTree  # 按结构识别阻断错误，不依赖日志排版。
-          report = Path("app/build/reports/lint-results-debug.xml")  # 对应本次 lintDebug 生成的默认报告。
+          report = Path("app/build/reports/lint-results-release.xml")  # 对应本次 lintRelease 生成的默认报告。
           if not report.is_file():  # 不能把无报告解读为检查通过。
-              print("::notice::未生成调试 Lint XML，请检查 Gradle 失败步骤。")  # 不改变之前的失败状态。
+              print("::notice::未生成发布 Lint XML，请检查 Gradle 失败步骤。")  # 不改变之前的失败状态。
           else:  # 仅解析本次清理后生成的报告。
               issues = ElementTree.parse(report).iterfind("issue")  # 顺序提取各项检查结论。
               for issue in issues:  # 仅发布会中断构建的错误。
@@ -94,19 +94,28 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
           if failures or errors:  # 测试报告含失败或错误时不允许上传。
               raise SystemExit("调试单元测试未全部通过")  # 即使构建配置忽略测试失败也保留此门槛。
 
-      - name: 校验 APK 和模块入口 # 前置构建及测试均成功后再读取调试包。
+      - name: 校验 APK 未签名且模块入口正确 # 前置构建及测试均成功后再读取未签名包。
         shell: python # 使用标准库直接检查 ZIP 条目，不将 APK 解压到磁盘。
         run: | # 校验成功后才输出可与下载文件比对的摘要。
-          import hashlib  # 计算调试包的 SHA-256 校验值。
+          import hashlib  # 计算未签名包的 SHA-256 校验值。
           import os  # 读取共享 APK 路径和步骤摘要位置。
           from pathlib import Path  # 检查文件类型、大小并读取原始字节。
           from zipfile import ZipFile  # 按 APK 的 ZIP 结构检查模块入口。
           apk = Path(os.environ["APK_PATH"])  # 与最后的上传步骤共用同一文件。
           if not apk.is_file() or apk.stat().st_size == 0:  # 拒绝缺失、非普通文件或空产物。
-              raise SystemExit("调试 APK 不存在或为空")  # 不允许上传无效文件。
+              raise SystemExit("未签名发布 APK 不存在或为空")  # 不允许上传无效文件。
           entry = "assets/xposed_init"  # 指定传统 Xposed 框架读取的入口清单。
           with ZipFile(apk) as package:  # 打开真实构建产物，格式损坏时直接失败。
-              if package.namelist().count(entry) != 1:  # 入口必须存在且不能出现同名重复条目。
+              names = package.namelist()  # 读取归档条目以检查 APK v1 签名证书或签名文件。
+              if any(Path(name).parent.as_posix().upper() == "META-INF" and Path(name).suffix.upper() in {".RSA", ".DSA", ".EC", ".SF"} for name in names):  # 不允许把已签名 APK 误当成可自行签名的包。
+                  raise SystemExit("APK 含 v1 签名文件")  # 停止上传错误产物。
+              with apk.open("rb") as payload:  # 从 ZIP 中央目录向前只读取签名块标识所在位置。
+                  payload.seek(max(0, package.start_dir - 16))  # APK v2/v3 签名块结束处紧贴中央目录。
+                  if payload.read(16) == b"APK Sig Block 42":  # 拒绝 APK 签名块，无需解析签名或读取任何密钥。
+                      raise SystemExit("APK 含 v2/v3 签名块")  # 此产物不是要求的未签名版本。
+              if apk.with_suffix(".apk.idsig").exists():  # v4 的签名另存于同名 .idsig 文件。
+                  raise SystemExit("未签名 APK 不应存在 v4 签名文件")  # 发现残留时停止交付。
+              if names.count(entry) != 1:  # 入口必须存在且不能出现同名重复条目。
                   raise SystemExit("APK 内的 assets/xposed_init 缺失或重复")  # 避免框架加载歧义。
               target = package.read(entry).decode("utf-8").strip()  # 读取入口内容，忽略首尾空白和末尾换行。
               if target != "io.github.lqaqlaaa.tot.TotEntry":  # 只允许约定的单一入口类全名。
@@ -117,10 +126,10 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:  # 将校验值附加到作业摘要。
               print(result, file=output)  # 方便下载后核对本地文件。
 
-      - name: 上传单个调试 APK # 仅前置步骤全部通过时生成 Actions 下载项，不创建发布版本。
+      - name: 上传单个未签名 APK # 仅前置步骤全部通过时生成 Actions 下载项，不创建发布版本。
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # 固定 upload-artifact v7.0.2 的提交。
         with: # 限定上传文件、下载形式和保留期限。
           path: ${{ env.APK_PATH }} # 只上传先前通过入口检查的 APK，不包含报告或源码。
           archive: false # 直接按 APK 原文件名提供下载，不再套一层 ZIP。
           if-no-files-found: error # 上传前若文件丢失则让工作流失败。
-          retention-days: 7 # 只保留七天的调试产物。
+          retention-days: 7 # 只保留七天的构建产物。
