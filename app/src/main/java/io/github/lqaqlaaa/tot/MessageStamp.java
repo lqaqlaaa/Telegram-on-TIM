@@ -87,7 +87,7 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         source = new WeakReference<>(body); // 不在清理句柄中强持有普通正文。
         reply = !media && body == null && MediaStyle.replyTarget(target); // 现有入口也会为空正文的快速文字调用，必须按已知引用外层区别处理。
         singleFace = media && (faceSurface(target) || "com.tencent.qqnt.aio.widget.SelectableLinearLayout".equals(target.getClass().getName())); // 可点击时锚定表情本体，否则锚定选择框；普通文字不参与。
-        View image = media && target instanceof android.widget.RelativeLayout ? target.findViewById(0x7f090416) : null; // 按 MediaAnchor 的动画主图编号在本次外框内复核。
+        View image = media && target instanceof android.widget.RelativeLayout ? target.findViewById(MediaAnchor.STICKER_IMAGE) : null; // 按 MediaAnchor 的动画主图编号在本次外框内复核。
         sticker = image != null && image.getParent() == target && "com.tencent.qqnt.aio.anisticker.view.AniStickerLottieView".equals(image.getClass().getName()); // 只认可直属动画本体，不凭编号豁免其他操作控件。
         label = value; // 只保留绘制用的时分，不保存原始时间戳或消息对象。
         DisplayMetrics metrics = target.getResources().getDisplayMetrics(); // 以目标所在窗口而不是模块设置页为准。
@@ -129,7 +129,7 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
     }
 
     private static boolean faceSurface(View view) { // 与 MediaAnchor 的纯单表情绘制面契约一致，无需读取文字或跨度。
-        return view instanceof TextView && view.getId() == 0x7f0902d1 && "com.tencent.qqnt.aio.widget.AIOMsgTextView".equals(view.getClass().getName()); // 编号和完整类型同时吻合才可按表情本体处理。
+        return view instanceof TextView && view.getId() == MediaAnchor.FACE_TEXT && "com.tencent.qqnt.aio.widget.AIOMsgTextView".equals(view.getClass().getName()); // 编号和完整类型同时吻合才可按表情本体处理。
     }
 
     private static int tint(View target, boolean outgoing, boolean night) { // 日间深绿发送底同样需要浅色时间。
@@ -286,16 +286,16 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
 
     private boolean blocked(ViewGroup parent, int x, int y, int w, int h, int depth) { // 传入当前父级内容坐标，既不查找行外控件，也不读取标签或文本。
         if (depth > 8 || parent.getChildCount() > 64) return true; // 异常深度或超大容器不做无界遍历，保守避让。
-        boolean album = depth == 0 && parent.getId() == 0x7f090e18; // 多图角标和图片共用面板，只认 MediaAnchor 核实的直属层。
+        boolean album = depth == 0 && parent.getId() == MediaAnchor.ALBUM_PANEL; // 多图角标和图片共用面板，只认 MediaAnchor 核实的直属层。
         for (int i = 0; i < parent.getChildCount(); i++) { // 只进入与候选时间相交的可见分支。
             View child = parent.getChildAt(i); // 不持有子控件，也不为按钮注册任何监听。
             if (child.getVisibility() != View.VISIBLE) continue; // 隐藏按钮不占据当前可见空间。
             child.getHitRect(probe); // 用父级坐标中的交互框，包含控件自身的位置变换。
             if (!StampFit.overlaps(x, y, w, h, probe.left, probe.top, probe.right, probe.bottom)) continue; // 相切或不相交不算遮挡。
             if (child instanceof Button || child instanceof ImageButton || child instanceof ProgressBar) return true; // 保护标准按钮、拖动条与加载状态，即使暂时不可点。
-            if (album && child.getId() == 0x7f094fac && child instanceof TextView) return true; // 可见计数即使不可点也要换角，不读取角标文字。
-            if (album && child.getId() == 0x7f0902f4 && child instanceof TextView) continue; // 多图画面由文字控件承载，带内距且可点也不是按钮。
-            if (sticker && depth == 0 && child.getId() == 0x7f090416) continue; // 已核实的动画主图可以缩放和响应点击，仍需检查其他兄弟控件。
+            if (album && child.getId() == MediaAnchor.ALBUM_COUNT && child instanceof TextView) return true; // 可见计数即使不可点也要换角，不读取角标文字。
+            if (album && child.getId() == MediaAnchor.ALBUM_PHOTO && child instanceof TextView) continue; // 多图画面由文字控件承载，带内距且可点也不是按钮。
+            if (sticker && depth == 0 && child.getId() == MediaAnchor.STICKER_IMAGE) continue; // 已核实的动画主图可以缩放和响应点击，仍需检查其他兄弟控件。
             boolean surface = child.getWidth() >= parent.getWidth() && child.getHeight() >= parent.getHeight(); // 整块可点击预览面不是独立的播放按钮。
             if (singleFace && i == 0 && (faceSurface(child) || depth == 0 && "com.tencent.qqnt.aio.widget.TextExtLinearLayout".equals(child.getClass().getName()))) surface = true; // 仅放行表情绘制面和已核实的首层包装，仍递归避开附加操作。
             if (!surface && (child.isClickable() || sticker && depth == 0) && child.getWidth() <= controlLimit && child.getHeight() <= controlLimit) return true; // 避开自绘小按钮及动画主图旁不可点击的角标。

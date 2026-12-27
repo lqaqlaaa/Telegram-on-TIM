@@ -12,10 +12,13 @@ import android.widget.TextView; // 只判断主昵称是否为空，不取出或
 import java.lang.ref.WeakReference; // 外部清理句柄不保活聊天窗口。
 
 final class SenderHeader implements View.OnAttachStateChangeListener, View.OnLayoutChangeListener, ViewTreeObserver.OnPreDrawListener { // 每个接收组首独立观察自己的模板。
+    private static final int TEMPLATE_LAYOUT = 0x7f09406e; // 用同一资源号识别行根本身或包装层内的原生行模板。
     private static final int NICK_SLOT = 0x7f092b38; // 原生约束将气泡顶部接在昵称槽底部，不能再把昵称塞入正文。
     private static final int MAIN_NICK = 0x7f0902d3; // 同步探测与异步复核共同限定 MainNickNameBlock 的主标签。
-    private static final int AVATAR_SLOT = 0x7f0929a8; // 组中和组尾的原生头像外槽可以只有一像素高。
-    private static final int BUBBLE_SLOT = 0x7f090e41; // 文字、引用和媒体共用的同级气泡外壳。
+    static final int AVATAR_SLOT = 0x7f0929a8; // 组中和组尾的原生头像外槽可以只有一像素高。
+    private static final int AVATAR_CONTAINER = 0x7f090238; // 在头像槽的直接子项中定位承接点击和长按的原生外框。
+    static final int AVATAR_IMAGE = 0x7f09023a; // 供同包代码识别头像外框内的原生图片控件。
+    static final int BUBBLE_SLOT = 0x7f090e41; // 文字、引用和媒体共用的同级气泡外壳。
     private static int reported; // 每种固定诊断只输出一次，不按消息刷屏。
     private final ViewGroup row; // 昵称与气泡的共同模板，防止在其他行恢复旧控件。
     private final FrameLayout frame; // 预置外槽是等待原生横排加入的稳定锚点。
@@ -42,7 +45,7 @@ final class SenderHeader implements View.OnAttachStateChangeListener, View.OnLay
 
     private static FrameLayout slot(View root, int id) { // 仅按本行结构查槽，预绑定阶段不检查可见性和尺寸。
         if (!(root instanceof ViewGroup group)) return null; // 没有行根时不向窗口扩大搜索。
-        View host = group.getId() == 0x7f09406e ? group : group.findViewById(0x7f09406e); // 行根外有包装时先定位原生 TemplateLayout。
+        View host = group.getId() == TEMPLATE_LAYOUT ? group : group.findViewById(TEMPLATE_LAYOUT); // 行根外有包装时先定位原生 TemplateLayout。
         ViewGroup template = host instanceof ViewGroup parent ? parent : group; // 没有模板标识时仍只接受行根的直接槽位。
         View view = direct(template, id); // 原生头像、昵称和气泡是模板的平级子项。
         return view instanceof FrameLayout frame ? frame : null; // 未知槽型交回宿主处理。
@@ -56,9 +59,9 @@ final class SenderHeader implements View.OnAttachStateChangeListener, View.OnLay
 
     static View avatar(View root) { // 返回拥有原生点击和长按的外框，不在这里改变头像显示状态。
         FrameLayout frame = slot(root, AVATAR_SLOT); // 不按是否入窗、组尾槽高或隐身标记过滤。
-        View shell = frame == null ? null : direct(frame, 0x7f090238); // AIOAvatarContentComponent 把外框直接加入此槽。
+        View shell = frame == null ? null : direct(frame, AVATAR_CONTAINER); // AIOAvatarContentComponent 把外框直接加入此槽。
         if (!(shell instanceof ViewGroup box) || !"com.tencent.mobileqq.aio.widget.AvatarContainer".equals(shell.getClass().getName())) return null; // 禁止把外层占位或徽标当成头像。
-        View photo = direct(box, 0x7f09023a); // 只验证图片控件身份，不提取图片数据。
+        View photo = direct(box, AVATAR_IMAGE); // 只验证图片控件身份，不提取图片数据。
         if (photo == null || !"com.tencent.mobileqq.aio.widget.CommonImageView".equals(photo.getClass().getName())) return null; // 异步创建未完成时允许头像栏稍后重查。
         return shell; // 包括组尾 INVISIBLE 的当前外框，是否使用由 AvatarRail 单独判定。
     }

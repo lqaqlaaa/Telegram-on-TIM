@@ -145,8 +145,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         if (closed || layer == null || avatar == null || !avatar.isAttachedToWindow() || !avatar.isShown()) return false; // 离屏或隐藏的外框不再提供照片。
         if (avatar.getWidth() <= 0 || avatar.getHeight() <= 0 || !inside(avatar, row) || !inside(row, item) || item.getParent() != layer.list) return false; // 未测量和已换父控件不参与。
         if (inside(bubble, avatar) || inside(avatar, bubble)) return false; // 正文装饰不是行头像。
-        if (!(avatar.getParent() instanceof View frame) || frame.getId() != 0x7f0929a8 || frame.getHeight() <= 1) return false; // 组中或组末的一像素占位不等于有效来源，不能放大旧图。
-        View photo = avatar.findViewById(0x7f09023a); // 仅复查 TIM 4050 外框里的原生图片状态。
+        if (!(avatar.getParent() instanceof View frame) || frame.getId() != SenderHeader.AVATAR_SLOT || frame.getHeight() <= 1) return false; // 组中或组末的一像素占位不等于有效来源，不能放大旧图。
+        View photo = avatar.findViewById(SenderHeader.AVATAR_IMAGE); // 仅复查 TIM 4050 外框里的原生图片状态。
         if (!(photo instanceof ImageView image) || image.getParent() != avatar || !image.isAttachedToWindow() || !image.isShown() || image.getAlpha() <= 0f || image.getWidth() <= 0 || image.getHeight() <= 0 || image.getDrawable() == null) return false; // 等待宿主交付可绘制内容，不显示隐藏或空白外框。
         for (View v = avatar; v != layer.list; ) { // 检查外框到当前列表的实时透明状态。
             if (!(v.getAlpha() > 0f) || !(v.getParent() instanceof View parent)) return false; // 不强行显示宿主主动透明的分支。
@@ -181,7 +181,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         if (carrier.getTranslationX() != writtenX || carrier.getTranslationY() != writtenY) return false; // 宿主已接管任一轴时不冻结旧位置，也不覆盖新位移。
         boolean assistFocus = false; // 未启用辅助服务时无需逐帧再查询头像内部节点。
         if (Build.VERSION.SDK_INT >= 29 && layer.access != null && layer.access.isEnabled()) { // 只在可跨行的平台检查辅助焦点，不把服务总开关当成焦点。
-            View photo = avatar.findViewById(0x7f09023a); // 仅核对头像分支，不访问服务列表或聊天内容。
+            View photo = avatar.findViewById(SenderHeader.AVATAR_IMAGE); // 仅核对头像分支，不访问服务列表或聊天内容。
             assistFocus = avatar.isAccessibilityFocused() || carrier.isAccessibilityFocused() || (photo != null && photo.isAccessibilityFocused()); // 图片、外框和随动父槽任一获焦都要保护。
         }
         AvatarBounds.Motion motion = AvatarBounds.motion(writtenX, writtenY, avatar.isPressed() && gesture == null, carrier.hasFocus(), assistFocus); // 已转交的跨行手势不算原位按压。

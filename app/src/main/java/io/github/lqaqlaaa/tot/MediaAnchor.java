@@ -17,6 +17,11 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
     private static final String FRAME = BASE + "text.AIOTextContentComponent$mContentWithForeground$2$1"; // 单表情沿用文字组件的前景包装层。
     private static final String SELECTOR = "com.tencent.qqnt.aio.widget.SelectableLinearLayout"; // 单表情的原生背景与内距位于选择容器。
     private static final String ANIMATION = "com.tencent.qqnt.aio.anisticker.view.AniStickerLottieView"; // 同名资源不能代替真实动画控件。
+    static final int STICKER_IMAGE = 0x7f090416; // 定位动画表情外框内的主图，供后续核对动画控件类型。
+    static final int FACE_TEXT = 0x7f0902d1; // 标识单个系统表情的文字绘制面，区别于外围选择容器。
+    static final int ALBUM_PANEL = 0x7f090e18; // 定位多图内容的内面板，排除外框的空白边距。
+    static final int ALBUM_PHOTO = 0x7f0902f4; // 定位多图面板内绘制图片的文字控件，编号与单图共用。
+    static final int ALBUM_COUNT = 0x7f094fac; // 标识多图计数角标，仅核对结构，不读取数量。
     private static Method reader; // 仅主线程缓存公共基类的方法，不持有组件、行或消息。
 
     private MediaAnchor() {} // 不创建携带行状态的实例。
@@ -31,7 +36,7 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
             if (FACE.equals(type)) return face(frame); // 单表情需要区分绘制面与外围选择容器。
             if (!(frame instanceof RelativeLayout)) return null; // 多图和两类超级表情均应有相对布局外层。
             if (ALBUM.equals(type)) return album(frame); // 计数角标与图片组合成一个时间目标。
-            View image = direct(frame, 0x7f090416); // 只认可动画组件加入本行外框的主图。
+            View image = direct(frame, STICKER_IMAGE); // 只认可动画组件加入本行外框的主图。
             return image != null && ANIMATION.equals(image.getClass().getName()) && image.getVisibility() == View.VISIBLE ? frame : null; // 时间跟随稳定外框，不接管动画和点击。
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 槽位未初始化或版本不符时不传播异常详情。
             return null; // 不以行根或附近任意图片替代未确认的媒体。
@@ -45,7 +50,7 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
             reader = method; // 仅在签名和声明类均匹配后复用元数据。
         }
         if (!(reader.invoke(component) instanceof ViewGroup slot) || slot.getParent() != row) return null; // 两套模板均把内容槽直接挂在行根下。
-        if (slot.getId() != 0x7f090e41 || !SLOT.equals(slot.getClass().getName()) || slot.getVisibility() != View.VISIBLE) return null; // 编号、类型与可见性必须同时成立。
+        if (slot.getId() != SenderHeader.BUBBLE_SLOT || !SLOT.equals(slot.getClass().getName()) || slot.getVisibility() != View.VISIBLE) return null; // 编号、类型与可见性必须同时成立。
         if (slot.getChildCount() != 1) return null; // 模板的 A 方法只追加当前正文，过渡期出现多个根时不猜测。
         View child = slot.getChildAt(0); // 读取唯一内容根，不要求已挂窗或完成测量。
         return child instanceof ViewGroup group && group.getVisibility() == View.VISIBLE ? group : null; // 首次绑定的零尺寸由时间层在布局后复核。
@@ -60,16 +65,16 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
             if (extra.getVisibility() != View.VISIBLE) return null; // 扩展层不可见时不使用残留的内部控件。
             surface = extra.getChildAt(0); // 只取扩展布局的首个绘制面，不触碰附加操作项。
         }
-        if (!(surface instanceof TextView) || surface.getId() != 0x7f0902d1 || surface.getVisibility() != View.VISIBLE) return null; // 只有本版表情的可见主控件可以承载时间。
+        if (!(surface instanceof TextView) || surface.getId() != FACE_TEXT || surface.getVisibility() != View.VISIBLE) return null; // 只有本版表情的可见主控件可以承载时间。
         if (!"com.tencent.qqnt.aio.widget.AIOMsgTextView".equals(surface.getClass().getName())) return null; // 不根据任意文字控件、尺寸或内容判断纯表情。
         return box; // 已确认表情绘制面，时间层能区分其点击与附加按钮，优先利用选择框内距以免挤在小表情上。
     }
 
     private static View album(ViewGroup frame) { // 只取组合画面，不落在多图外侧的空白边距。
-        if (!(direct(frame, 0x7f090e18) instanceof RelativeLayout panel) || panel.getVisibility() != View.VISIBLE) return null; // 核对多图专属内面板。
-        View picture = direct(panel, 0x7f0902f4); // 此编号与单图共用，但多图由 TextView 绘制。
+        if (!(direct(frame, ALBUM_PANEL) instanceof RelativeLayout panel) || panel.getVisibility() != View.VISIBLE) return null; // 核对多图专属内面板。
+        View picture = direct(panel, ALBUM_PHOTO); // 此编号与单图共用，但多图由 TextView 绘制。
         if (!(picture instanceof TextView) || picture.getVisibility() != View.VISIBLE) return null; // 缺图或仅有角标时不显示时间。
-        return direct(panel, 0x7f094fac) instanceof TextView ? panel : null; // 计数控件只用于核对结构，不依赖其显示状态或数值。
+        return direct(panel, ALBUM_COUNT) instanceof TextView ? panel : null; // 计数控件只用于核对结构，不依赖其显示状态或数值。
     }
 
     private static View direct(ViewGroup parent, int id) { // 将编号匹配限制在已确认容器的第一层。
