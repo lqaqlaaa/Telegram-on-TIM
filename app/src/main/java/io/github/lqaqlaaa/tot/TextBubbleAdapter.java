@@ -26,7 +26,8 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     private final Object styles; // 只保留宿主无参样式工具的单例。
     private final BindDepth depth = new BindDepth(); // 在主线程按组件身份合并完整绑定与换肤，不吞掉其他组件的回调。
     private final boolean[] applied = new boolean[4]; // 日夜收发分别报告，换肤不沿用首次状态。
-    private final boolean[] skipped = new boolean[2]; // 每侧只报告一次特殊背景，避免滚动时重复记录。
+    private final boolean[] skipped = new boolean[4]; // 分日夜和收发报告，不能用白天的跳过日志掩盖夜间问题。
+    private boolean nativeFont; // 文字度量异常时只报告一次，保留已通过校验的底图。
     private boolean failed; // 只记录首个回调异常，不打印异常消息或堆栈。
     private boolean grouped; // 仅确认是否实际收到过连续样式，不记录消息次序。
     private volatile boolean ready; // 两个回调都注册成功后才允许处理 UI。
@@ -120,43 +121,53 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         boolean outgoing = (boolean) self.invoke(row); // 每次重绑重新确定收发方向。
         int side = outgoing ? 1 : 0; // 供两侧独立的首次诊断使用。
         if (text == null) return; // 尚未创建控件时等待下一次宿主绑定。
-        View target = text; // 常规布局的背景就在正文上。
-        if (text.getBackground() == null && text.getParent() instanceof LinearLayout) { // 宿主有时将底图和边距交给中间容器。
-            LinearLayout parent = (LinearLayout) text.getParent(); // 不扫描兄弟节点或上层列表。
-            Object outer = container.invoke(content); // 用实际选择框确认中间容器的归属。
-            if (outer != null && parent != outer && parent.getParent() == outer) target = parent; // 严禁替换选择框和独立前景。
+        boolean night = HostPalette.night(text.getContext()); // 在检查透明度前读取应用内主题，引用与文字使用同一来源。
+        int key = side + (night ? 2 : 0); // 每种方向及主题独立判断，不复用上一条消息的配色。
+        View target = text; // 优先采用实际正文控件的背景。
+        Drawable inner = text.getBackground(); // 缓存本轮底图引用，不读取显示内容。
+        if ((inner == null || emptyColor(inner)) && text.getParent() instanceof LinearLayout parent) { // 透明占位与没有内层背景均可能由中间层实际绘制。
+            Object outer = container.invoke(content); // 只沿明确的正文到选择框路径核验。
+            if (outer != null && parent != outer && parent.getParent() == outer && parent.getBackground() != null) target = parent; // 绝不替换外层选择框。
         }
-        Drawable old = target.getBackground(); // 保留本次宿主设置的背景，避免将共享图层直接染色。
-        int source = surface(old); // 只接受标准不透明纯色和本模块自己的图形。
-        if (Color.alpha(source) != 255 || target.getBackgroundTintList() != null) { // 复杂皮肤和选择状态应保留宿主的配套边距。
-            if (!skipped[side]) TotEntry.log((outgoing ? "发送" : "接收") + (old == null ? "正文没有主背景，保留原布局。" : "正文为特殊或有状态背景，保留原布局。")); // 区分找不到底图和皮肤保护。
-            skipped[side] = true; // 仅限制跳过日志，不阻止后续正常行生效。
-            return; // 不在不确定的控件上仅改变字号或边距。
+        Drawable old = target.getBackground(); // 保留宿主原图，重绑时仅恢复本次覆盖的对象。
+        int source = surface(old); // 完全透明也用作不支持的动态和自定义图层的哨兵值。
+        int fill = HostPalette.standardFill(outgoing, night, source); // 只为已验证的标准静态矩形放行夜间接收叠色。
+        ColorStateList tint = target.getBackgroundTintList(); // 主题可能在 View 上单独提供颜色，状态列表仍属于宿主。
+        boolean fixedTint = tint != null && !outgoing && night && !tint.isStateful() && Color.alpha(tint.getDefaultColor()) != 0; // 仅在深色接收侧暂时解除可见的静态着色。
+        if (Color.alpha(fill) != 255 || (tint != null && !fixedTint)) { // 图片、空底、状态色和未适配皮肤不能强制重绘。
+            String reason = old == null ? "没有底图" : tint != null && !fixedTint ? "保留宿主着色" : "透明、动态或未识别背景 " + old.getClass().getSimpleName(); // 仅报告 UI 类型，不输出行信息。
+            if (!skipped[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "深色" : "浅色") + "正文跳过换色：" + reason); // 跳过原因与主题来源分开呈现。
+            skipped[key] = true; // 不逐条记录消息。
+            return; // 单独的聊天行入口仍可按已知类型处理头像与时间。
         }
         BubblePosition original = BubblePosition.from(group.invoke(styles, row)); // 保留 TIM 对换人、时间和独立消息的判断。
         BubblePosition position = edges.resolve(row, original); // 只移除已确认跨越非文字行的连接，不增加宿主未给出的连接。
         float density = target.getResources().getDisplayMetrics().density; // 使用当前窗口密度而非模块设置页的密度。
         BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 复用工厂的分组外距，额外计算可测量的正文留白。
         if (box == null) return; // 无有效像素时不得只改变文字。
-        boolean night = HostPalette.night(target.getContext()); // 跟随 TIM 应用内主题而非仅系统模式。
-        int fill = HostPalette.fill(outgoing, night, source); // 保留正文、链接和选区颜色。
         ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position, source); // 保留换色前的宿主原底，复用时仍按当前主题选色。
         LayerDrawable background = new LayerDrawable(new Drawable[]{bubble}); // 不照搬旧图层四边的 10 dp 内缩。
         background.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只留纵向间距，物理尾侧空间由正文内距承担。
         View surfaceView = target; // 恢复闭包只持有本轮的控件和样式快照，不捕获消息行。
-        Padding prior = new Padding(surfaceView); // 在替换底图前同时保存四边和相对内距模式。
+        Padding prior = new Padding(surfaceView); // 保存四边、方向与静态着色，避免换肤时沿用旧值。
         Runnable pending = null; // 字体调整完成但监听尚未登记时，由创建方负责撤回。
         TextBinding installed = null; // 区分登记中断和行级附加处理失败，避免重复还原。
         boolean padded = false; // 写内距中途失败时四边可能不完整，不能只按最终值识别。
         try { // 先处理可能自带内距的背景，再写最终排版。
             surfaceView.setBackground(background); // 只替换本次实际承担背景的那一层。
+            if (fixedTint) surfaceView.setBackgroundTintList(null); // 换掉原图后再解开静态着色，原图自身不被清空。
             surfaceView.setPadding(box.left, box.top, box.right, box.bottom); // 以绝对四边写入本次分组对应的间距。
             padded = true; // 此后只有仍匹配模块值的内距才允许撤销。
-            Runnable undo = TextMetrics.apply(surfaceView, text, box); // 同步取得可一次性执行的文字恢复操作。
-            pending = undo; // 登记构造失败时也要撤销已经成功的字号和行距。
+            try { // 原生字号能力与底图识别相互独立。
+                pending = TextMetrics.apply(surfaceView, text, box); // 文字适配内部会在失败时撤销自身的部分写入。
+            } catch (Exception | LinkageError issue) { // 快速文字或自动字号的能力不足不应让底色失效。
+                if (!nativeFont) TotEntry.log("保留原生文字度量，气泡继续生效：" + issue.getClass().getSimpleName()); // 不记录文案和异常消息。
+                nativeFont = true; // 只限制提示，不阻止后续控件正常调整。
+            }
+            Runnable undo = pending; // 只向重绑回调交付本次实际成功的恢复动作。
             installed = new TextBinding(content, surfaceView, text, position, box, () -> { // 登记成功后恢复责任移交给当前绑定。
                 try { // 即使某个文字属性无法恢复，也继续交还背景和内距。
-                    undo.run(); // 撤销字号、行距和最小尺寸覆盖。
+                    if (undo != null) undo.run(); // 未改字号时仅交还背景和边距。
                 } finally { // 分别核对背景和内距，避免只换图后遗留上一条的间距。
                     prior.restore(surfaceView, old, background, box, false); // 仅撤回仍属于本次模块写入的属性。
                 }
@@ -178,8 +189,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             }
             throw failure; // 交给外层输出一次脱敏诊断。
         }
-        int key = side + (night ? 2 : 0); // 同一方向的日夜模式分别去重。
-        if (!applied[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "夜间" : "日间") + (fill == source ? "正文底色不变，已调整轮廓和行高。" : "正文已改色并调整轮廓和行高。")); // 同色不冒充改色。
+        if (!applied[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "深色" : "浅色") + (fill == source ? "正文同色换形" : "正文已换色换形") + (pending == null ? "，沿用原生行高。" : "，已调整行高。")); // 报告实际完成的操作。
         applied[key] = true; // 不记录之后每一条消息。
         if (!grouped && position != BubblePosition.SINGLE) { // 一次确认宿主确实交付了分组样式。
             grouped = true; // 不记录后续分组或消息顺序。
@@ -188,6 +198,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     }
 
     private static final class Padding { // 保存四边及其坐标模式，不持有控件、组件或行对象。
+        private final ColorStateList tint; // 记录本次换图前的着色对象，重绑时不覆盖宿主新设置的颜色。
         private final boolean relative; // 区分起止方向内距与物理左右内距。
         private final int first; // 相对模式为起始侧，绝对模式为左侧。
         private final int top; // 保存上方内距。
@@ -195,6 +206,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         private final int bottom; // 保存下方内距。
 
         Padding(View view) { // 保存当前内距而不是从 Drawable 推算控件的设置。
+            tint = view.getBackgroundTintList(); // 保存原生着色引用而非改写共享列表。
             relative = view.isPaddingRelative(); // 先确认模式，避免恢复时丢失布局方向语义。
             first = relative ? view.getPaddingStart() : view.getPaddingLeft(); // 按原坐标系记录第一侧。
             top = view.getPaddingTop(); // 上方不受布局方向影响。
@@ -210,6 +222,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         void restore(View view, Drawable original, Drawable applied, BubbleLayout box, boolean partial) { // 必须在换回原背景之前判定内距归属。
             boolean ownBackground = view.getBackground() == applied; // 宿主已经换图时不得用旧图覆盖。
             boolean ownPadding = !view.isPaddingRelative() && view.getPaddingLeft() == box.left && view.getPaddingTop() == box.top && view.getPaddingRight() == box.right && view.getPaddingBottom() == box.bottom; // 只接管仍与模块绝对四边完全一致的内距。
+            if (tint != null && view.getBackgroundTintList() == null && ownBackground) view.setBackgroundTintList(tint); // 只在模块底图和清空状态同时保留时还原。
             if (!ownBackground) { // 换图与改内距是两个独立操作。
                 if (ownPadding) write(view); // 宿主仅更换背景时仍需撤回旧行内距。
                 return; // 保留宿主的新图和已经重设的内距。
@@ -223,14 +236,18 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         }
     }
 
+    private static boolean emptyColor(Drawable background) { // 只有普通无状态透明占位才能越过正文层查找实际背景。
+        return background.getClass() == ColorDrawable.class && !background.isStateful() && background.getColorFilter() == null && Color.alpha(((ColorDrawable) background).getColor()) == 0; // 动画和自定义背景保留在原处。
+    }
+
     private static int surface(Drawable drawable) { // 透明值表示不支持，绝不将选择器或图片拍平成纯色。
-        if (!plain(drawable)) return Color.TRANSPARENT; // 拒绝空值、动态状态、滤镜或动画中的透明底图。
+        if (!plain(drawable)) return Color.TRANSPARENT; // 拒绝空值、状态与滤镜，纯色自身的叠色另交主题分支。
         Drawable base = drawable; // 非图层形式的纯色矩形可直接检查。
         if (drawable.getClass() == LayerDrawable.class) { // 不修改涟漪或自定义图层的子类。
             LayerDrawable layers = (LayerDrawable) drawable; // 只读标准图层中的唯一形状。
             if (layers.getNumberOfLayers() != 1) return Color.TRANSPARENT; // 多层可能包含独立装饰或交互反馈。
             base = layers.getDrawable(0); // 取出实际填充，避免按外层亮度猜色。
-            if (!plain(base)) return Color.TRANSPARENT; // 内层也必须完全不透明且无动态状态。
+            if (!plain(base)) return Color.TRANSPARENT; // 独立核验内层形状是否带有动画和交互状态。
         }
         if (base.getClass() == ColorDrawable.class) return ((ColorDrawable) base).getColor(); // 支持不经过 e/g 工厂的直接纯色背景。
         if (base.getClass() == ShapeDrawable.class && ((ShapeDrawable) base).getShape() instanceof ClassicBubble classic) { // 仅模块自身的图形带有原底快照。
@@ -240,10 +257,12 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         GradientDrawable shape = (GradientDrawable) base; // 检查未经过工厂替换的宿主矩形。
         ColorStateList colors = shape.getColor(); // 渐变底图不提供可用的纯色填充。
         if (shape.getShape() != GradientDrawable.RECTANGLE || colors == null || colors.isStateful()) return Color.TRANSPARENT; // 只对标准的静态矩形生效。
-        return colors.getDefaultColor(); // 调用方再次检查实际填充是否完全不透明。
+        return colors.getDefaultColor(); // 把纯色完整通道交给统一判断，不提前去掉夜间叠色。
     }
 
     private static boolean plain(Drawable drawable) { // 外层与底图共用同一兼容性边界。
-        return drawable != null && !drawable.isStateful() && drawable.getAlpha() == 255 && drawable.getColorFilter() == null; // 保留状态反馈、透明动画及滤镜。
+        if (drawable == null || drawable.isStateful() || drawable.getColorFilter() != null) return false; // 动态及受滤镜控制的效果不做静态替换。
+        if (drawable.getClass() == ColorDrawable.class) return true; // 纯色 Drawable 的 alpha 就是其颜色通道，稍后按主题和方向判断。
+        return drawable.getAlpha() == 255; // 普通矩形或外层的独立透明动画仍须保护。
     }
 }

@@ -10,8 +10,8 @@ android { // 配置应用标识、Android 平台版本和 Java 编译参数。
         applicationId = "io.github.lqaqlaaa.tot" // 指定系统安装和识别本模块所用的应用 ID。
         minSdk = 26 // 最低支持 Android 8.0，低于此版本不可安装。
         targetSdk = 35 // 采用面向 Android 15 的平台行为约束。
-        versionCode = 3 // 第一阶段版本高于测试反馈对应的 0.1.1。
-        versionName = "0.2.0" // 标识宿主主题和文字行框改造阶段。
+        versionCode = 4 // 高于反馈版本 0.2.0，便于识别本轮修复构建。
+        versionName = "0.2.1" // 标识经典气泡与聊天行显示修复。
     }
 
     compileOptions { // 统一 Java 源码语言级别和字节码目标。

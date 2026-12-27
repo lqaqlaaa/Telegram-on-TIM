@@ -70,12 +70,12 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
             return null; // 对不安全的图层不做任何改写。
         }
         int source = colors.getDefaultColor(); // 仅查看背景色，不查找正文视图或读取文字。
-        if (Color.alpha(source) != 255 || base.getAlpha() != 255 || base.getColorFilter() != null) { // 保留透明占位、过渡动画和已有滤镜效果。
-            skip("半透明或带滤镜的气泡"); // 说明没有强制覆盖该背景的原因。
-            return null; // 不把透明消息区域填成实色。
+        boolean night = HostPalette.night(context); // 先采样 TIM 当前开关，不能让接收底的叠色提前跳过查询。
+        int fill = HostPalette.standardFill(outgoing, night, source); // 只在已验证的单层纯色矩形上启用夜间接收特例。
+        if (Color.alpha(fill) != 255 || base.getAlpha() != 255 || base.getColorFilter() != null || original.getColorFilter() != null) { // 填充色透明度不等同于图层动画或滤镜。
+            skip("透明占位、动态透明度、滤镜或受保护皮肤"); // 与找不到主题入口分开报告。
+            return null; // 不覆盖动态效果和完全透明的占位图。
         }
-        boolean night = HostPalette.night(context); // 优先使用 TIM 实际主题，独立换肤后立即更新。
-        int fill = HostPalette.fill(outgoing, night, source); // 夜间亮底也需要转换，原色仅用于兼容判断。
         ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, radius, position, source); // 保留工厂原底，正文复用夜间图形时可按新主题重新选色。
         bubble.setIntrinsicWidth(base.getIntrinsicWidth()); // 不改变宿主依据背景测量得到的宽度。
         bubble.setIntrinsicHeight(base.getIntrinsicHeight()); // 保留原有固有高度，包括未指定时的负值。

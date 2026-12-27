@@ -40,4 +40,23 @@ public class HostPaletteTest { // 不依赖 TIM 进程、控件或 Android 颜�
             assertEquals(source, HostPalette.fill(true, true, source)); // 夜间发送不得强制铺深蓝。
         }
     }
+
+    @Test // 原普通文字在查询主题前就会拒绝这些半透明来源，引用却已经正常配色。
+    public void standardNightIncomingAcceptsTranslucentPaintOnlyOnThatPath() { // 使用同一原底来回切换，防止工厂与文字逻辑分叉。
+        for (int source : new int[]{0x01000000, 0x33FFFFFF, 0x80182533, 0xFEFFFFFF}) { // 覆盖弱叠色、半透明白、暗底和接近不透明的边界。
+            assertEquals(0xFF182533, HostPalette.standardFill(false, true, source)); // 只给已核对的普通接收气泡铺完整夜间色。
+            assertEquals(source, HostPalette.standardFill(false, false, source)); // 关闭夜间主题后不残留深色覆盖。
+            assertEquals(source, HostPalette.standardFill(true, true, source)); // 同一张发送底图不走接收修正。
+            assertEquals(source, HostPalette.standardFill(true, false, source)); // 日间发送仍保留半透明皮肤。
+        }
+    }
+
+    @Test // 保留原有通用透明度测试，并单独覆盖标准气泡的特殊边界。
+    public void standardFillNeverPaintsAnEmptySlot() { // 完全透明不等于半透明背景，透明白也必须保留。
+        assertEquals(0, HostPalette.standardFill(false, true, 0)); // 未识别结构的哨兵值不能触发换色。
+        assertEquals(0x00FFFFFF, HostPalette.standardFill(false, true, 0x00FFFFFF)); // 透明占位不变成实体色块。
+        assertEquals(0xFF182533, HostPalette.standardFill(false, true, 0xFFFFFFFF)); // 原厂白底在夜间仍跟随 TIM。
+        assertEquals(0xFFFFFFFF, HostPalette.standardFill(false, false, 0xFFFFFFFF)); // 切回浅色不得缓存夜间状态。
+        assertEquals(0xFF2B5278, HostPalette.standardFill(true, true, 0xFF508FFF)); // 原厂发送侧蓝底继续适配。
+    }
 }
