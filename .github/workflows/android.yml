@@ -1,0 +1,104 @@
+name: Android 调试构建 # 在工作流列表中标明只生成调试包。
+
+"on": # 仅允许以下三种入口触发检查。
+  push: # 处理推送事件。
+    branches: [main] # 只构建推送到 main 分支的变更。
+  pull_request: # 用普通拉取请求事件检查合并结果，不使用目标仓库的特权事件。
+  workflow_dispatch: # 允许从 Actions 页面手动启动同一套检查。
+
+permissions: # 为本工作流的自动令牌指定最小仓库权限。
+  contents: read # 仅读取仓库内容，不授予推送或发布权限。
+
+jobs: # 将测试、检查与产物上传放在同一个作业中。
+  debug: # 使用同一份检出和构建结果完成所有检查。
+    runs-on: ubuntu-24.04 # 固定 GitHub 托管的 Linux 镜像系列，不依赖本机工具链。
+    timeout-minutes: 30 # 限制作业时间，避免解析依赖时无限等待。
+    env: # 让校验与上传使用同一个精确文件路径。
+      APK_PATH: app/build/outputs/apk/debug/app-debug.apk # 只选择单应用的默认调试 APK。
+    steps: # 先准备工具链，再构建并验证产物。
+      - name: 检出源码 # 读取触发本次检查的源码版本。
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 固定 checkout v7.0.1 的提交。
+        with: # 限制检出后的凭据保留行为。
+          persist-credentials: false # 后续构建命令不继承检出动作保存的 Git 凭据。
+
+      - name: 配置 JDK 17 # 为 Android 插件和 Java 编译准备一致的运行环境。
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # 固定 setup-java v6.3.0 的提交。
+        with: # 明确选择 JDK 发行版和主版本。
+          distribution: temurin # 使用 Eclipse Temurin 的 JDK 构建。
+          java-version: "17" # 满足 AGP 8.7.3 对 Java 运行环境的要求。
+
+      - name: 核对 Android SDK # 优先复用托管镜像预装的平台和构建工具。
+        shell: bash # 使用 Bash 的文件条件表达式。
+        run: | # 仅在组件缺失时向当前临时运行器补装指定版本。
+          if [[ ! -s "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/34.0.0/aapt2" ]]; then # 检查平台接口文件和构建工具是否可用。
+            sdkmanager "platforms;android-35" "build-tools;34.0.0" # 请求编译平台及 AGP 8.7 的默认构建工具，失败则终止。
+          fi # 预装组件齐全时无需下载。
+
+      - name: 配置 Gradle 8.9 # 不要求仓库提交二进制 Wrapper。
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # 固定 Gradle Actions v6.5.0 的提交。
+        with: # 将构建工具和缓存策略交给同一个动作管理。
+          gradle-version: "8.9" # 将 AGP 8.7.3 匹配的 Gradle 版本放入执行路径。
+          cache-provider: basic # 只使用基础 Gradle 缓存，不再叠加 setup-java 的缓存。
+
+      - name: 执行单元测试、Lint 和调试构建 # 独立任务尽量执行完毕，任一失败仍使本步失败。
+        id: build # 供后续汇总区分构建失败和未启动构建。
+        run: gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintDebug :app:assembleDebug # 先清理旧产物和报告，再执行三项调试任务。
+
+      - name: 汇总实际执行的测试 # 即使 Gradle 报错也尽量给出本轮测试数量。
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }} # 跳过已取消或未进入构建的作业，不掩盖原始构建错误。
+        shell: python # 用运行器自带的 Python 标准库解析 JUnit XML。
+        run: | # 仅接受当前调试单元测试任务报告，不把无源码当作成功。
+          import os  # 读取 GitHub 提供的作业摘要路径。
+          from pathlib import Path  # 定位报告目录并打开摘要文件。
+          from xml.etree import ElementTree  # 结构化解析 Gradle 生成的测试套件。
+          reports = Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")  # 只统计本任务的 XML 报告。
+          total = skipped = failures = errors = 0  # 缺少报告时保留零计数，交给下方检查拒绝。
+          for report in reports:  # 汇总所有测试类，避免只看第一份报告。
+              suite = ElementTree.parse(report).getroot()  # 损坏的 XML 会使本步失败。
+              cases = suite.findall("testcase")  # 读取实际的用例节点，不单凭报告文件存在判定成功。
+              if suite.tag != "testsuite" or int(suite.attrib["tests"]) != len(cases):  # 拒绝格式错误或声明数量不符的报告。
+                  raise SystemExit("JUnit 报告结构或用例数异常：" + report.name)  # 停止汇总，阻止上传不可信产物。
+              total += len(cases)  # 累加本套件记录的全部用例。
+              skipped += int(suite.attrib["skipped"])  # 跳过的用例不计入实际执行数量。
+              failures += int(suite.attrib["failures"])  # 累加断言失败数量。
+              errors += int(suite.attrib["errors"])  # 累加测试错误数量。
+          executed = total - skipped  # 计算实际执行数，避免全跳过时误报通过。
+          summary = f"测试总数 {total}，执行 {executed}，跳过 {skipped}，失败 {failures}，错误 {errors}"  # 统一日志和摘要中的统计口径。
+          print(summary)  # 在步骤输出中显示测试统计。
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:  # 追加摘要，不覆盖已有记录。
+              print(summary, file=output)  # 在工作流运行页面列出测试结果。
+          if executed < 1:  # 拦截无报告、零用例或全部跳过的构建。
+              raise SystemExit("没有实际执行的调试单元测试")  # 明确标记本次验收失败。
+          if failures or errors:  # 测试报告含失败或错误时不允许上传。
+              raise SystemExit("调试单元测试未全部通过")  # 即使构建配置忽略测试失败也保留此门槛。
+
+      - name: 校验 APK 和模块入口 # 前置构建及测试均成功后再读取调试包。
+        shell: python # 使用标准库直接检查 ZIP 条目，不将 APK 解压到磁盘。
+        run: | # 校验成功后才输出可与下载文件比对的摘要。
+          import hashlib  # 计算调试包的 SHA-256 校验值。
+          import os  # 读取共享 APK 路径和步骤摘要位置。
+          from pathlib import Path  # 检查文件类型、大小并读取原始字节。
+          from zipfile import ZipFile  # 按 APK 的 ZIP 结构检查模块入口。
+          apk = Path(os.environ["APK_PATH"])  # 与最后的上传步骤共用同一文件。
+          if not apk.is_file() or apk.stat().st_size == 0:  # 拒绝缺失、非普通文件或空产物。
+              raise SystemExit("调试 APK 不存在或为空")  # 不允许上传无效文件。
+          entry = "assets/xposed_init"  # 指定传统 Xposed 框架读取的入口清单。
+          with ZipFile(apk) as package:  # 打开真实构建产物，格式损坏时直接失败。
+              if package.namelist().count(entry) != 1:  # 入口必须存在且不能出现同名重复条目。
+                  raise SystemExit("APK 内的 assets/xposed_init 缺失或重复")  # 避免框架加载歧义。
+              target = package.read(entry).decode("utf-8").strip()  # 读取入口内容，忽略首尾空白和末尾换行。
+              if target != "io.github.lqaqlaaa.tot.TotEntry":  # 只允许约定的单一入口类全名。
+                  raise SystemExit("Xposed 入口不是预期的 TotEntry")  # 拒绝错包和多入口产物。
+          digest = hashlib.sha256(apk.read_bytes()).hexdigest()  # 对将要上传的 APK 本身计算摘要。
+          result = f"{apk.name} SHA-256: {digest}"  # 将文件名和校验值绑定展示。
+          print(result)  # 在运行日志中保留文件校验值。
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:  # 将校验值附加到作业摘要。
+              print(result, file=output)  # 方便下载后核对本地文件。
+
+      - name: 上传单个调试 APK # 仅前置步骤全部通过时生成 Actions 下载项，不创建发布版本。
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # 固定 upload-artifact v7.0.2 的提交。
+        with: # 限定上传文件、下载形式和保留期限。
+          path: ${{ env.APK_PATH }} # 只上传先前通过入口检查的 APK，不包含报告或源码。
+          archive: false # 直接按 APK 原文件名提供下载，不再套一层 ZIP。
+          if-no-files-found: error # 上传前若文件丢失则让工作流失败。
+          retention-days: 7 # 只保留七天的调试产物。

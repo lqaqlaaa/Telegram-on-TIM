@@ -1,0 +1,3 @@
+plugins { // 在根工程集中声明应用模块使用的插件版本。
+    id "com.android.application" version "8.7.3" apply false // 固定支持 API 35 的 AGP，仅由 app 模块应用。
+}

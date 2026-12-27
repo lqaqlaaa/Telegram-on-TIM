@@ -1,0 +1,8 @@
+<!-- 为管理器提供本模块的推荐作用域。 -->
+<resources>
+    <!-- 作用域按实际包名匹配，禁止按语言替换。 -->
+    <string-array name="tot_scope" translatable="false">
+        <!-- 仅选择 Android 版 TIM。 -->
+        <item>com.tencent.tim</item>
+    </string-array>
+</resources>

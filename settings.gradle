@@ -1,0 +1,29 @@
+pluginManagement { // 为插件请求提供独立的解析仓库，避免将 Xposed 仓库用于加载插件。
+    repositories { // 按声明顺序查找插件及其构建依赖。
+        google() // 从 Google Maven 解析 Android 应用插件。
+        mavenCentral() // 从 Maven Central 补齐插件的通用依赖。
+        gradlePluginPortal() // 将 Gradle 官方插件门户放在插件仓库列表末尾。
+    }
+}
+
+dependencyResolutionManagement { // 在设置脚本统一管理各模块的编译与测试依赖来源。
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS) // 模块若自行添加仓库则使配置失败，防止绕开来源限制。
+    repositories { // 以下仓库仅参与项目依赖解析。
+        google() // 提供 Android 构建所需的 Google Maven 组件。
+        mavenCentral() // 提供 JUnit 及其传递依赖。
+        exclusiveContent { // 将传统 Xposed API 单独交给官方仓库，不在其他仓库寻找该模块。
+            forRepository { // 延迟创建只服务于下方筛选范围的仓库。
+                maven { // 使用 Maven 布局读取 API 的 POM 和 JAR。
+                    name = "XposedApi" // 为依赖解析日志提供可辨认的仓库名称。
+                    url = uri("https://api.xposed.info/") // 指向已核对过 API 82 的官方仓库根地址。
+                }
+            }
+            filter { // 限定这个仓库可以提供的依赖坐标。
+                includeModule("de.robv.android.xposed", "api") // 仅接收传统 API 模块，不向此站查询其他依赖。
+            }
+        }
+    }
+}
+
+rootProject.name = "Telegram-on-TIM" // 固定工程名称，避免检出目录名改变构建标识。
+include(":app") // 只注册一个 Android 应用模块。

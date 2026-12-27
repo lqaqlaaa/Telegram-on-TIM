@@ -1,0 +1,26 @@
+# 排除开发者私有的构建缓存。
+.gradle/
+# 排除 Android 模块与根构建产物。
+build/
+# 排除 IDE 的机器设置。
+.idea/
+# 排除 IDE 自动生成的模块索引。
+*.iml
+# 不发布本地 SDK 路径。
+local.properties
+# 排除包含个人设置的环境文件。
+.env*
+# 排除本地密钥库。
+*.jks
+# 排除其他 Android 签名密钥。
+*.keystore
+# 不公开签名参数。
+keystore.properties
+# 防止提交主机安装包与测试包。
+*.[Aa][Pp][Kk]
+# 排除应用发布构建产物。
+*.aab
+# 排除设备日志。
+*.log
+# 保留私有研发记录，仅本地维护。
+/工作日志/
