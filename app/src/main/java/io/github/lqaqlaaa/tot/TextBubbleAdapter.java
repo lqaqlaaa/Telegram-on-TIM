@@ -1,7 +1,6 @@
 package io.github.lqaqlaaa.tot; // 把普通文字的宿主适配与独立设置页隔离。
 
 import android.content.res.ColorStateList; // 仅从无状态的纯色背景读取底色。
-import android.content.res.Configuration; // 按当前控件的日夜模式选择配色。
 import android.graphics.Color; // 检查背景透明度和亮度，不读取正文。
 import android.graphics.drawable.ColorDrawable; // 兼容未经过气泡工厂的纯色底图。
 import android.graphics.drawable.Drawable; // 保存宿主原背景，供失败时恢复。
@@ -9,10 +8,8 @@ import android.graphics.drawable.GradientDrawable; // 只接纳标准的纯色�
 import android.graphics.drawable.LayerDrawable; // 在单层图形上下预留组内或组间空隙。
 import android.graphics.drawable.ShapeDrawable; // 识别本模块工厂已交付的气泡。
 import android.os.Looper; // 将视图修改限制在主线程。
-import android.util.TypedValue; // 通过系统的 sp 换算保留无障碍字号缩放。
 import android.view.View; // 同时兼容普通文本控件和非 TextView 的快速控件。
 import android.widget.LinearLayout; // 仅识别正文与选择框之间的直接容器。
-import android.widget.TextView; // 标准文字控件使用公开字号接口。
 import java.lang.reflect.Method; // 初始化时缓存宿主已核实的 UI 方法，不遍历消息对象。
 import java.util.List; // 仅在 TIM 提交分组之前同步检查相邻项的控件类型。
 import java.util.concurrent.atomic.AtomicBoolean; // 为可能跨线程的分组观察限制首次失败提示。
@@ -28,12 +25,11 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     private final Method group; // 复用 TIM 已有的同人分组结果。
     private final Object styles; // 只保留宿主无参样式工具的单例。
     private final ThreadLocal<Integer> depth = new ThreadLocal<>(); // 只计数同线程嵌套绑定，不跨行保留状态。
-    private final boolean[] applied = new boolean[2]; // 主线程按收发分别报告第一次成功应用。
+    private final boolean[] applied = new boolean[4]; // 日夜收发分别报告，换肤不沿用首次状态。
     private final boolean[] skipped = new boolean[2]; // 每侧只报告一次特殊背景，避免滚动时重复记录。
     private boolean failed; // 只记录首个回调异常，不打印异常消息或堆栈。
     private boolean grouped; // 仅确认是否实际收到过连续样式，不记录消息次序。
     private volatile boolean ready; // 两个回调都注册成功后才允许处理 UI。
-    private Method fastSize; // 首次遇到快速文字控件才解析其公开字号接口。
 
     private TextBubbleAdapter(ClassLoader loader, Class<?> owner, Class<?> style, Class<?> content, Method bind) throws Exception { // 在注册前一次核对读操作的签名。
         Class<?> item = loader.loadClass("com.tencent.mobileqq.aio.msg.AIOMsgItem"); // 只把宿主的行基类用于匹配 UI 参数类型。
@@ -91,11 +87,18 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         }
     }
 
-    @Override // 在原方法执行前只记完整绑定的嵌套深度。
-    protected void beforeHookedMethod(MethodHookParam param) { // 不修改参数或返回值。
-        if (Looper.myLooper() != Looper.getMainLooper() || !bind.equals(param.method)) return; // 独立换肤没有整行绑定范围。
-        Integer count = depth.get(); // 只读取当前线程上尚未结束的完整绑定次数。
-        depth.set(count == null ? 1 : count + 1); // 使本次绑定内调用的 G 暂缓至 f 完成。
+    @Override // 在最外层绑定或独立换肤前恢复旧样式。
+    protected void beforeHookedMethod(MethodHookParam param) { // 先清理上一条，随后由 TIM 写入新的原生基线。
+        if (Looper.myLooper() != Looper.getMainLooper()) return; // 异步预处理禁止修改 Android 控件。
+        Integer count = depth.get(); // 判断是否已经处于完整绑定中。
+        if (bind.equals(param.method)) depth.set(count == null ? 1 : count + 1); // 配对记录完整绑定嵌套。
+        else if (count != null) return; // 完整绑定内部的换肤不能重复恢复。
+        try { // 清理失败也不能阻止原生绑定。
+            TextBinding.reset(param.thisObject); // 去除旧行的字体下限、内缩和测量监听。
+        } catch (RuntimeException | LinkageError error) { // 仅记录异常类型。
+            if (!failed) TotEntry.log("文字重绑还原失败：" + error.getClass().getSimpleName()); // 不输出异常内容。
+            failed = true; // 限制同一异常重复提示。
+        }
     }
 
     @Override // 同时处理完整绑定收尾和独立皮肤刷新。
@@ -137,32 +140,39 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         BubblePosition position = edges.resolve(row, original); // 只移除已确认跨越非文字行的连接，不增加宿主未给出的连接。
         float density = target.getResources().getDisplayMetrics().density; // 使用当前窗口密度而非模块设置页的密度。
         BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 复用工厂的分组外距，额外计算可测量的正文留白。
-        int mode = target.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK; // 换肤时重新判断深浅模式。
-        if (box == null || (mode != Configuration.UI_MODE_NIGHT_YES && mode != Configuration.UI_MODE_NIGHT_NO)) return; // 缺少有效像素尺寸或配色依据时不改布局。
-        int fill = BubbleTheme.forSurface(outgoing, mode == Configuration.UI_MODE_NIGHT_YES, source, Color.luminance(source)); // 不覆盖文字、链接和选区颜色。
+        if (box == null) return; // 无有效像素时不得只改变文字。
+        boolean night = HostPalette.night(target.getContext()); // 跟随 TIM 应用内主题而非仅系统模式。
+        int fill = HostPalette.fill(outgoing, night, source); // 保留正文、链接和选区颜色。
         ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position); // 新建独立形状，避免复用上条消息的方向和尾部。
         LayerDrawable background = new LayerDrawable(new Drawable[]{bubble}); // 不照搬旧图层四边的 10 dp 内缩。
         background.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只留纵向间距，物理尾侧空间由正文内距承担。
         int left = target.getPaddingLeft(); // 保存宿主左内距，仅在本次失败时恢复。
         int top = target.getPaddingTop(); // 保存宿主上内距，不作为新值的计算基数。
         int right = target.getPaddingRight(); // 保存宿主右内距，避免失败后残留尾侧补偿。
+        View surfaceView = target; // 闭包仅捕获已选定的视图，不持有行数据。
         int bottom = target.getPaddingBottom(); // 保存宿主下内距以成组恢复。
         try { // 背景可能自带 padding，因此先写背景再定最终内距。
             target.setBackground(background); // 只替换本次实际承担背景的那一层。
             target.setPadding(box.left, box.top, box.right, box.bottom); // 将留白纳入控件测量，让换行与高度计算使用同一可用宽度。
-            if (text instanceof TextView) { // 普通路径使用 Android 原生文字接口。
-                ((TextView) text).setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); // 由系统按用户字号换算，不固定像素或行高。
-            } else if ("com.tencent.qqnt.aio.widget.AIOMsgFasterTextView".equals(text.getClass().getName())) { // 快速控件不是 TextView，禁止强制类型转换。
-                if (fastSize == null) fastSize = text.getClass().getMethod("setTextSize", int.class, float.class); // 缓存公开的双参数字号方法。
-                fastSize.invoke(text, TypedValue.COMPLEX_UNIT_SP, 16f); // 与普通控件使用相同缩放单位。
-            } else throw new NoSuchMethodException(); // 未知控件不得只留下半套样式。
+            Runnable undo = TextMetrics.apply(target, text, box); // 按实际字体行框统一可见高度并保存原值。
+            new TextBinding(content, target, text, position, box, () -> { // 在下一条消息绑定前成组恢复控件。
+                try { // 尺寸与背景分开恢复，避免一个失败阻断另一个。
+                    undo.run(); // 撤销字号、行距和最小尺寸覆盖。
+                } finally { // 宿主已换图时不得把旧背景覆盖回来。
+                    if (surfaceView.getBackground() == background) { // 只撤销本次写入的独立图层。
+                        surfaceView.setBackground(old); // 先交还原始 Drawable。
+                        surfaceView.setPadding(left, top, right, bottom); // 再恢复底图可能改写的四边内距。
+                    }
+                }
+            });
         } catch (Exception | LinkageError error) { // 非预期的宿主控件拒绝写入时恢复原布局。
             target.setBackground(old); // 先还原宿主背景对象，不改动其共享内容。
             target.setPadding(left, top, right, bottom); // 恢复更换背景之前记录的实际内距。
             throw error; // 交给外层输出一次脱敏诊断。
         }
-        if (!applied[side]) TotEntry.log((outgoing ? "发送" : "接收") + "普通文字已应用经典气泡、尾侧留白与 16sp 字号。"); // 只确认赋值完成，不推断实际屏幕像素。
-        applied[side] = true; // 每个方向的成功状态相互独立。
+        int key = side + (night ? 2 : 0); // 同一方向的日夜模式分别去重。
+        if (!applied[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "夜间" : "日间") + (fill == source ? "正文底色不变，已调整轮廓和行高。" : "正文已改色并调整轮廓和行高。")); // 同色不冒充改色。
+        applied[key] = true; // 不记录之后每一条消息。
         if (!grouped && position != BubblePosition.SINGLE) { // 一次确认宿主确实交付了分组样式。
             grouped = true; // 不记录后续分组或消息顺序。
             TotEntry.log("检测到 TIM 连续消息分组，已按组内位置绘制。"); // 便于区分只收到单条与绘制未命中。

@@ -2,7 +2,6 @@ package io.github.lqaqlaaa.tot; // 将宿主 Android 绘制逻辑与纯 Java 主
 
 import android.content.Context; // 使用气泡自身的资源配置，不缓存页面。
 import android.content.res.ColorStateList; // 识别纯色填充并保留有状态的宿主皮肤。
-import android.content.res.Configuration; // 区分已知的日间与夜间标志。
 import android.content.res.Resources; // 读取当前密度并按同一资源环境复制图层。
 import android.graphics.Color; // 使用 Android 的 sRGB 亮度和透明度计算。
 import android.graphics.Rect; // 传递原图形的内容内边距。
@@ -16,7 +15,8 @@ import de.robv.android.xposed.XC_MethodHook; // 只处理原工厂正常返回�
 final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独立回调，不共享可变 Drawable。
     private final boolean outgoing; // 注册时确定方向，不通过消息内容猜测。
     private final AtomicBoolean ready; // 两侧注册完成后才可替换结果。
-    private final AtomicBoolean applied = new AtomicBoolean(); // 每个方向只记录第一次实际应用。
+    private final AtomicBoolean day = new AtomicBoolean(); // 记录本方向日间首次交付。
+    private final AtomicBoolean dark = new AtomicBoolean(); // 夜间换肤后独立报告实际改色。
     private final AtomicBoolean skipped = new AtomicBoolean(); // 避免不兼容的图层在滚动时反复刷屏。
 
     BubbleAdapter(boolean outgoing, AtomicBoolean ready) { // 绑定固定方向和共享的就绪闸门。
@@ -35,22 +35,21 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
                 return; // 不将未识别类型替换成默认图形。
             }
             BubblePosition position = BubblePosition.from(param.args[1]); // 按本行的宿主样式分组，不依赖列表回调的先后顺序。
-            LayerDrawable styled = copy((LayerDrawable) result, context.getResources(), position); // 在隔离副本上绘制当前行的连接边。
+            LayerDrawable styled = copy((LayerDrawable) result, context, position); // 以本次界面上下文查主题并生成独立图层。
             if (styled == null) return; // 无法安全修改时沿用 TIM 原对象。
             param.setResult(styled); // 不改变调用参数，只交付经过检查的新背景。
-            if (applied.compareAndSet(false, true)) TotEntry.log(side() + "工厂已按分组返回背景，等待正文绑定。"); // 只确认工厂交付，不声称界面已显示。
         } catch (RuntimeException | LinkageError error) { // 禁止异常沿正常 UI 绘制路径传播。
             skip("绘制适配异常：" + error.getClass().getSimpleName()); // 仅记录类型，不输出可能包含数据的异常文本。
         }
     }
 
-    private LayerDrawable copy(LayerDrawable original, Resources res, BubblePosition position) { // 仅复制本版确认的单层矩形气泡。
-        int mode = res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK; // 逐次读取日夜模式，避免切换后颜色残留。
+    private LayerDrawable copy(LayerDrawable original, Context context, BubblePosition position) { // 只处理标准纯色气泡，不接管其他皮肤。
+        Resources res = context.getResources(); // 保留当前窗口的物理密度和图层资源。
         float density = res.getDisplayMetrics().density; // 让圆角、分组外间距和正文使用同一屏幕密度。
         BubbleLayout layout = BubbleLayout.of(outgoing, position, density); // 一次计算绝对留白，不对旧内缩继续加减。
         float radius = BubbleTheme.radiusPx(density); // 尺寸规则与设置页预览共用一份实现。
-        if (layout == null || radius <= 0f || (mode != Configuration.UI_MODE_NIGHT_YES && mode != Configuration.UI_MODE_NIGHT_NO)) { // 未知配置不推断正文颜色。
-            skip("密度或日夜模式未知"); // 标识资源配置问题。
+        if (layout == null || radius <= 0f) { // 不因系统与 TIM 的日夜开关不同而跳过。
+            skip("气泡尺寸无效"); // 密度异常时保留宿主图层。
             return null; // 交回宿主背景。
         }
         if (original.getClass() != LayerDrawable.class || original.getNumberOfLayers() != 1 || original.isStateful()) { // 多层、按压状态或自定义皮肤不可扁平化。
@@ -75,8 +74,8 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
             skip("半透明或带滤镜的气泡"); // 说明没有强制覆盖该背景的原因。
             return null; // 不把透明消息区域填成实色。
         }
-        boolean night = mode == Configuration.UI_MODE_NIGHT_YES; // 使用绘制上下文而非设置应用的日夜状态。
-        int fill = BubbleTheme.forSurface(outgoing, night, source, Color.luminance(source)); // 根据原底色亮度保守选色，不把浅色正文直接放到浅绿底上。
+        boolean night = HostPalette.night(context); // 优先使用 TIM 实际主题，独立换肤后立即更新。
+        int fill = HostPalette.fill(outgoing, night, source); // 夜间亮底也需要转换，原色仅用于兼容判断。
         ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, radius, position); // 仅独立消息和组末绘尾。
         bubble.setIntrinsicWidth(base.getIntrinsicWidth()); // 不改变宿主依据背景测量得到的宽度。
         bubble.setIntrinsicHeight(base.getIntrinsicHeight()); // 保留原有固有高度，包括未指定时的负值。
@@ -84,6 +83,8 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
         if (base.getPadding(padding)) bubble.setPadding(padding); // 沿用原形状的内容内距，正文绑定完成后再单独设置控件。
         clone.setDrawable(0, bubble); // 只替换副本的唯一底图，不改宿主共享资源或触摸范围。
         clone.setLayerInset(0, 0, layout.insetTop, 0, layout.insetBottom); // 移除左右各 10 dp 的重复内缩，纵向只保留分组间距。
+        AtomicBoolean once = night ? dark : day; // 日夜首个成功结果分别报告。
+        if (once.compareAndSet(false, true)) TotEntry.log(side() + (night ? "夜间" : "日间") + (fill == source ? "工厂同色换形。" : "工厂已改色换形。")); // 明确区分同色和改色，不当作最终显示。
         return clone; // 上层只接收已完整配置的新图层。
     }
 

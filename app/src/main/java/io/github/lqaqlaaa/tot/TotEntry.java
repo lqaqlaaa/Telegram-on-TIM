@@ -62,6 +62,7 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
             return; // 未匹配时完全不触碰绘制链路。
         }
         ClassLoader loader = app.getClassLoader(); // 通过宿主的类加载器解析绘制参数。
+        HostPalette.install(loader); // 先解析 TIM 自己的主题开关，确保工厂和正文使用同一信号。
         Class<?> owner = loader.loadClass("com.tencent.mobileqq.aio.utils.ai"); // 仅匹配本版已核实的气泡图形工厂。
         Class<?> style = loader.loadClass("com.tencent.mobileqq.aio.msglist.holder.skin.TimBubbleStyle"); // 校验样式类型，不读取消息数据。
         try { // 普通文字绑定与工厂分开安装，某个入口不可用时仍保留另一条路径。
