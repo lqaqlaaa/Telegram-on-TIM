@@ -8,10 +8,10 @@ import android.content.res.Configuration; // 读取系统当前的深浅色配�
 import android.graphics.Color; // 根据气泡亮度确定预览文字的对比色。
 import android.graphics.Insets; // 保存新系统返回的四边安全距离。
 import android.graphics.Typeface; // 使用系统粗体区分标题和正文。
-import android.graphics.drawable.GradientDrawable; // 为卡片与气泡绘制纯色圆角背景。
+import android.graphics.drawable.GradientDrawable; // 为设置页卡片绘制纯色圆角背景，气泡单独使用共享绘制器。
 import android.os.Build; // 按系统版本选择窗口边距接口。
 import android.os.Bundle; // 接收系统重建页面时提供的状态。
-import android.view.Gravity; // 将收发气泡分别排在行首和行尾。
+import android.view.Gravity; // 在固定从左到右的预览中将接收气泡靠左、发送气泡靠右。
 import android.view.View; // 设置旧版系统栏和状态文字的无障碍属性。
 import android.view.ViewGroup; // 引用自适应宽高常量。
 import android.view.Window; // 设置当前页面的系统栏外观。
@@ -48,6 +48,9 @@ public final class SettingsActivity extends Activity { // 只管理模块本地�
         int surface = night ? 0xff1d2c3b : Color.WHITE; // 以轻微明度差分隔设置卡片。
         int muted = night ? 0xffbfd0df : 0xff506477; // 给解释文字保留足够对比度。
         ScrollView page = new ScrollView(this); // 创建可滚动的全屏容器。
+        if (Build.VERSION.SDK_INT >= 29) { // 仅在 Android 10 及以上调用系统自动深色转换接口。
+            page.setForceDarkAllowed(false); // 本页已按日夜模式自绘，禁止系统再次转换页面及其子控件的颜色。
+        }
         page.setBackgroundColor(base); // 让系统栏后方也呈现页面底色。
         page.setFillViewport(true); // 内容较短时仍填满可见区域。
         LinearLayout body = column(20); // 为页面四周保留独立于系统栏的留白。
@@ -55,11 +58,16 @@ public final class SettingsActivity extends Activity { // 只管理模块本地�
         body.addView(text("Telegram on TIM", 15, accent, true)); // 标明模块名称。
         body.addView(text("经典聊天气泡", 26, ink, true)); // 用主标题说明本页可修改的内容。
 
-        LinearLayout preview = card(body, night ? 0xff192f41 : 0xffdcecf7); // 用淡蓝聊天底色衬托真实主题的气泡。
+        LinearLayout preview = card(body, night ? 0xff0e1621 : 0xffdce9dc); // 夜间用深蓝灰、日间用浅灰绿衬托收发气泡。
+        preview.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); // 只固定预览的布局方向，让两侧气泡始终与物理尾尖同向。
         preview.addView(text("样式预览 · 示例对话", 14, accent, true)); // 明确对话为示例，不能当作实际启用证据。
-        bubble(preview, "河边的樱花开了。", false); // 用接收样式展示第一句示例。
-        bubble(preview, "周六一起去看看？", true); // 用发送样式展示右侧回复。
-        bubble(preview, "好，老地方见。", false); // 以第二条接收示例展示相邻气泡间距。
+        bubble(preview, "到哪儿啦？", false); // 以接收短句展示左侧尾巴和随内容收窄的气泡。
+        bubble(preview, "桥上。刚才停了一下，湖里的月亮比天上的还圆。", true); // 用发送长句展示右侧气泡换行后的留白。
+        bubble(preview, "往左看，我在那棵挂着小灯的树下。", false); // 用接收长句展示左侧尾巴与多行正文的间距。
+        bubble(preview, "看到你了！", true); // 以发送短句展示右侧小气泡的轮廓。
+        TextView note = text("仅为示例，非 TIM 真机截图。日间若原发送气泡为深色，会改用深绿色以适配浅色文字。", 14, muted, false); // 说明预览与实际深色发送气泡的配色差异。
+        note.setPadding(0, dp(12), 0, 0); // 在说明与最后一条消息之间留出间距。
+        preview.addView(note); // 将兼容性说明放在预览卡内，避免被误认成对话。
 
         LinearLayout controls = card(body, surface); // 将开关与操作结果放在同一张卡片。
         toggle = new Switch(this); // 将整行文字与控件做成一个可点击目标。
@@ -163,10 +171,12 @@ public final class SettingsActivity extends Activity { // 只管理模块本地�
     private void bubble(LinearLayout parent, String sample, boolean outgoing) { // 用与实际气泡相同的主题参数绘制纯本地示例。
         int fill = BubbleTheme.color(outgoing, night); // 按收发方向与当前深浅色获取气泡底色。
         TextView line = text(sample, 16, Color.luminance(fill) > 0.179f ? Color.BLACK : Color.WHITE, false); // 依据相对亮度选取对比度较高的黑色或白色文字。
-        line.setBackground(rounded(fill, BubbleTheme.radiusPx(density))); // 直接使用共享主题返回的像素圆角，避免重复换算。
-        line.setPadding(dp(14), dp(9), dp(14), dp(9)); // 为文字保留气泡内边距。
+        line.setBackground(ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density))); // 每条示例使用独立的共享样式底图，沿用主题的 12 dp 主圆角和收发尾巴。
+        int side = dp(11); // 为正文左右各留 11 dp，不含尾巴占用的宽度。
+        int tailSide = side + dp(6); // 仅在尾巴所在的一侧加上 6 dp，防止文字挤入尾尖。
+        line.setPaddingRelative(outgoing ? side : tailSide, dp(7), outgoing ? tailSide : side, dp(7)); // 左收右发分别避开左尾和右尾，上下各留 7 dp。
         LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); // 气泡随文字宽高变化，不限制行数。
-        row.gravity = outgoing ? Gravity.END : Gravity.START; // 发送靠行尾，接收靠行首。
+        row.gravity = outgoing ? Gravity.END : Gravity.START; // 预览固定从左到右，因此发送贴右、接收贴左，不随系统语言翻转。
         row.topMargin = dp(10); // 分开相邻的示例消息。
         row.setMarginStart(outgoing ? dp(24) : 0); // 发送消息较长时仍给另一侧留白。
         row.setMarginEnd(outgoing ? 0 : dp(24)); // 接收消息换行后仍能辨认方向。

@@ -47,10 +47,10 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
                 private final AtomicBoolean attached = new AtomicBoolean(); // 本次启动的安装闸门与包加载闸门分离。
             });
             log("经典气泡已开启，等待 TIM 初始化。"); // 尚未匹配到绘制接口，不提前报告已应用。
+        } catch (NoSuchMethodError error) { // 先捕获缺失方法，再由下方 LinkageError 处理其余链接问题。
+            log("当前系统缺少所需的应用初始化接口。"); // 不尝试更广泛的接口替代。
         } catch (RuntimeException | LinkageError | XposedHelpers.ClassNotFoundError error) { // 配置或初始化接口不可用时不中断启动。
             log("初始化失败，检查 LSPosed 兼容接口：" + error.getClass().getSimpleName()); // 只记录错误类别。
-        } catch (NoSuchMethodError error) { // 初始化时点与当前系统不兼容时保留原样。
-            log("当前系统缺少所需的应用初始化接口。"); // 不尝试更广泛的接口替代。
         }
     }
 
