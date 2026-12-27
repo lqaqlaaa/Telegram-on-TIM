@@ -61,10 +61,14 @@ public final class SettingsActivity extends Activity { // 只管理模块本地�
         LinearLayout preview = card(body, night ? 0xff0e1621 : 0xffdce9dc); // 夜间用深蓝灰、日间用浅灰绿衬托收发气泡。
         preview.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); // 只固定预览的布局方向，让两侧气泡始终与物理尾尖同向。
         preview.addView(text("样式预览 · 示例对话", 14, accent, true)); // 明确对话为示例，不能当作实际启用证据。
-        bubble(preview, "到哪儿啦？", false); // 以接收短句展示左侧尾巴和随内容收窄的气泡。
-        bubble(preview, "桥上。刚才停了一下，湖里的月亮比天上的还圆。", true); // 用发送长句展示右侧气泡换行后的留白。
-        bubble(preview, "往左看，我在那棵挂着小灯的树下。", false); // 用接收长句展示左侧尾巴与多行正文的间距。
-        bubble(preview, "看到你了！", true); // 以发送短句展示右侧小气泡的轮廓。
+        bubble(preview, "到哪儿啦？", false, BubblePosition.SINGLE); // 以独立的接收短句展示左侧尾巴。
+        bubble(preview, "桥上。刚才停了一下，湖里的月亮比天上的还圆。", true, BubblePosition.HEAD); // 用可换行的长句开始右侧分组，首条向下连接且不带尾。
+        bubble(preview, "拍了张照片。", true, BubblePosition.MID); // 展示右侧中条上下相接的圆角。
+        bubble(preview, "你在哪边呀？", true, BubblePosition.TAIL); // 在发送组的最后一条展示右尾。
+        bubble(preview, "往左看，我在那棵挂着小灯的树下。", false, BubblePosition.HEAD); // 换到左侧另起一组，展示接收长句的正文留白。
+        bubble(preview, "我在挥手。", false, BubblePosition.MID); // 展示左侧中条的紧凑间距和无尾轮廓。
+        bubble(preview, "看见了吗？", false, BubblePosition.TAIL); // 用左尾结束接收分组。
+        bubble(preview, "看到你了！", true, BubblePosition.SINGLE); // 以独立的发送短句展示完整右侧气泡。
         TextView note = text("仅为示例，非 TIM 真机截图。日间若原发送气泡为深色，会改用深绿色以适配浅色文字。", 14, muted, false); // 说明预览与实际深色发送气泡的配色差异。
         note.setPadding(0, dp(12), 0, 0); // 在说明与最后一条消息之间留出间距。
         preview.addView(note); // 将兼容性说明放在预览卡内，避免被误认成对话。
@@ -168,16 +172,16 @@ public final class SettingsActivity extends Activity { // 只管理模块本地�
         });
     }
 
-    private void bubble(LinearLayout parent, String sample, boolean outgoing) { // 用与实际气泡相同的主题参数绘制纯本地示例。
+    private void bubble(LinearLayout parent, String sample, boolean outgoing, BubblePosition position) { // 用示例指定的收发方向和分组位置绘制一条本地消息。
         int fill = BubbleTheme.color(outgoing, night); // 按收发方向与当前深浅色获取气泡底色。
         TextView line = text(sample, 16, Color.luminance(fill) > 0.179f ? Color.BLACK : Color.WHITE, false); // 依据相对亮度选取对比度较高的黑色或白色文字。
-        line.setBackground(ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density))); // 每条示例使用独立的共享样式底图，沿用主题的 12 dp 主圆角和收发尾巴。
-        int side = dp(11); // 为正文左右各留 11 dp，不含尾巴占用的宽度。
-        int tailSide = side + dp(6); // 仅在尾巴所在的一侧加上 6 dp，防止文字挤入尾尖。
-        line.setPaddingRelative(outgoing ? side : tailSide, dp(7), outgoing ? tailSide : side, dp(7)); // 左收右发分别避开左尾和右尾，上下各留 7 dp。
+        float radius = BubbleTheme.radiusPx(density); // 将主题圆角按预览屏幕密度换算为像素。
+        line.setBackground(ClassicBubble.create(outgoing, fill, radius, position)); // 按方向和组内位置绘制圆角，仅单条和组末带尾。
+        int vertical = BubblePosition.verticalPx(density); // 上下内距共用同一个像素值，给多行正文留出空间。
+        line.setPadding(BubblePosition.leftPx(outgoing, density), vertical, BubblePosition.rightPx(outgoing, density), vertical); // 按物理左右留出尾侧空间，使同组无尾行的正文也与末条对齐。
         LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); // 气泡随文字宽高变化，不限制行数。
         row.gravity = outgoing ? Gravity.END : Gravity.START; // 预览固定从左到右，因此发送贴右、接收贴左，不随系统语言翻转。
-        row.topMargin = dp(10); // 分开相邻的示例消息。
+        row.topMargin = dp(position.joinTop() ? 2 : 10); // 中条和末条与上一条只隔 2 dp，组首和单条前保留 10 dp。
         row.setMarginStart(outgoing ? dp(24) : 0); // 发送消息较长时仍给另一侧留白。
         row.setMarginEnd(outgoing ? 0 : dp(24)); // 接收消息换行后仍能辨认方向。
         parent.addView(line, row); // 将示例加入聊天预览，不访问真实会话。

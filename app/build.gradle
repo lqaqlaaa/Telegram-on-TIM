@@ -6,12 +6,12 @@ android { // 配置应用标识、Android 平台版本和 Java 编译参数。
     namespace = "io.github.lqaqlaaa.tot" // 让生成的资源类和清单相对类名使用模块包名。
     compileSdk = 35 // 以 Android 35 的公开接口编译应用。
 
-    defaultConfig { // 将首版参数应用到所有构建变体。
+    defaultConfig { // 所有构建变体共用应用标识、系统要求与版本信息。
         applicationId = "io.github.lqaqlaaa.tot" // 指定系统安装和识别本模块所用的应用 ID。
         minSdk = 26 // 最低支持 Android 8.0，低于此版本不可安装。
         targetSdk = 35 // 采用面向 Android 15 的平台行为约束。
-        versionCode = 1 // 设置首版供系统比较升级顺序的整数版本号。
-        versionName = "0.1.0" // 指定展示给用户的首版版本名。
+        versionCode = 2 // 让系统按高于首版的版本号识别本次气泡修复。
+        versionName = "0.1.1" // 在应用详情中区分本版与未处理分组的 0.1.0。
     }
 
     compileOptions { // 统一 Java 源码语言级别和字节码目标。

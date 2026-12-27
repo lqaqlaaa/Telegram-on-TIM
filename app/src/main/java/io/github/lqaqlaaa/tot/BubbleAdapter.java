@@ -8,8 +8,8 @@ import android.graphics.Color; // 使用 Android 的 sRGB 亮度和透明度计�
 import android.graphics.Rect; // 传递原图形的内容内边距。
 import android.graphics.drawable.Drawable; // 检查原图形可否通过常量状态复制。
 import android.graphics.drawable.GradientDrawable; // 检查宿主原图是否为标准纯色矩形。
-import android.graphics.drawable.LayerDrawable; // 保留宿主已有的图层内缩和尺寸。
-import android.graphics.drawable.ShapeDrawable; // 承载与设置页相同的带尾轮廓。
+import android.graphics.drawable.LayerDrawable; // 在独立图层上调整绘制边界而不改变布局参数。
+import android.graphics.drawable.ShapeDrawable; // 承载与设置页相同的分组轮廓。
 import java.util.concurrent.atomic.AtomicBoolean; // 共享启用状态并限制日志频率。
 import de.robv.android.xposed.XC_MethodHook; // 只处理原工厂正常返回的结果。
 
@@ -34,19 +34,22 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
                 skip("背景并非预期图层"); // 为用户提供排查其他气泡模块的线索。
                 return; // 不将未识别类型替换成默认图形。
             }
-            LayerDrawable styled = copy((LayerDrawable) result, context.getResources()); // 在隔离副本上配置外观。
+            BubblePosition position = BubblePosition.from(param.args[1]); // 按本行的宿主样式分组，不依赖列表回调的先后顺序。
+            LayerDrawable styled = copy((LayerDrawable) result, context.getResources(), position); // 在隔离副本上绘制当前行的连接边。
             if (styled == null) return; // 无法安全修改时沿用 TIM 原对象。
             param.setResult(styled); // 不改变调用参数，只交付经过检查的新背景。
-            if (applied.compareAndSet(false, true)) TotEntry.log(side() + "气泡已返回带尾背景，底色按原亮度适配。"); // 只确认工厂交付，不声称界面已显示。
+            if (applied.compareAndSet(false, true)) TotEntry.log(side() + "工厂已按分组返回背景，等待正文绑定。"); // 只确认工厂交付，不声称界面已显示。
         } catch (RuntimeException | LinkageError error) { // 禁止异常沿正常 UI 绘制路径传播。
             skip("绘制适配异常：" + error.getClass().getSimpleName()); // 仅记录类型，不输出可能包含数据的异常文本。
         }
     }
 
-    private LayerDrawable copy(LayerDrawable original, Resources res) { // 仅复制本版确认的单层矩形气泡。
+    private LayerDrawable copy(LayerDrawable original, Resources res, BubblePosition position) { // 仅复制本版确认的单层矩形气泡。
         int mode = res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK; // 逐次读取日夜模式，避免切换后颜色残留。
-        float radius = BubbleTheme.radiusPx(res.getDisplayMetrics().density); // 尺寸规则与设置页预览共用一份实现。
-        if (radius <= 0f || (mode != Configuration.UI_MODE_NIGHT_YES && mode != Configuration.UI_MODE_NIGHT_NO)) { // 未知配置不推断正文颜色。
+        float density = res.getDisplayMetrics().density; // 让圆角、分组外间距和正文使用同一屏幕密度。
+        BubbleLayout layout = BubbleLayout.of(outgoing, position, density); // 一次计算绝对留白，不对旧内缩继续加减。
+        float radius = BubbleTheme.radiusPx(density); // 尺寸规则与设置页预览共用一份实现。
+        if (layout == null || radius <= 0f || (mode != Configuration.UI_MODE_NIGHT_YES && mode != Configuration.UI_MODE_NIGHT_NO)) { // 未知配置不推断正文颜色。
             skip("密度或日夜模式未知"); // 标识资源配置问题。
             return null; // 交回宿主背景。
         }
@@ -55,7 +58,7 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
             return null; // 不损坏选择态或其他插件的皮肤。
         }
         Drawable base = original.getDrawable(0); // 仅检查单层中的图形，不读取宿主界面数据。
-        Drawable.ConstantState state = original.getConstantState(); // 保留原图层的位置及内缩参数。
+        Drawable.ConstantState state = original.getConstantState(); // 取得复制原图层所需的常量状态。
         if (state == null || base == null || base.getClass() != GradientDrawable.class) { // 不复制无法还原的资源或自定义图形。
             skip("图层不可复制或不是标准形状"); // 未知图形仅提醒一次。
             return null; // 继续返回原始对象。
@@ -74,12 +77,13 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
         }
         boolean night = mode == Configuration.UI_MODE_NIGHT_YES; // 使用绘制上下文而非设置应用的日夜状态。
         int fill = BubbleTheme.forSurface(outgoing, night, source, Color.luminance(source)); // 根据原底色亮度保守选色，不把浅色正文直接放到浅绿底上。
-        ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, radius); // 和预览使用同一条带尾曲线。
+        ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, radius, position); // 仅独立消息和组末绘尾。
         bubble.setIntrinsicWidth(base.getIntrinsicWidth()); // 不改变宿主依据背景测量得到的宽度。
         bubble.setIntrinsicHeight(base.getIntrinsicHeight()); // 保留原有固有高度，包括未指定时的负值。
         Rect padding = new Rect(); // 仅在生成背景时读取一次原形状内边距。
-        if (base.getPadding(padding)) bubble.setPadding(padding); // 将图形内边距交还宿主，外层内缩由副本保留。
+        if (base.getPadding(padding)) bubble.setPadding(padding); // 沿用原形状的内容内距，正文绑定完成后再单独设置控件。
         clone.setDrawable(0, bubble); // 只替换副本的唯一底图，不改宿主共享资源或触摸范围。
+        clone.setLayerInset(0, 0, layout.insetTop, 0, layout.insetBottom); // 移除左右各 10 dp 的重复内缩，纵向只保留分组间距。
         return clone; // 上层只接收已完整配置的新图层。
     }
 
