@@ -14,10 +14,13 @@ import android.view.View; // 同时兼容普通文本控件和非 TextView 的�
 import android.widget.LinearLayout; // 仅识别正文与选择框之间的直接容器。
 import android.widget.TextView; // 标准文字控件使用公开字号接口。
 import java.lang.reflect.Method; // 初始化时缓存宿主已核实的 UI 方法，不遍历消息对象。
+import java.util.List; // 仅在 TIM 提交分组之前同步检查相邻项的控件类型。
+import java.util.concurrent.atomic.AtomicBoolean; // 为可能跨线程的分组观察限制首次失败提示。
 import de.robv.android.xposed.XC_MethodHook; // 同时跟随完整绑定和独立换肤。
 import de.robv.android.xposed.XposedBridge; // 成对安装两个范围明确的 UI 回调。
 
 final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法信息，不持有列表行、消息或界面引用。
+    private final TextRunEdges edges = new TextRunEdges(); // 只按弱身份记录与非文字行相邻的断点，不持有聊天列表。
     private final Method bind; // 完整绑定在换肤后还会更新字体，须等最外层返回。
     private final Method body; // m 返回宿主当前使用的文字控件。
     private final Method container; // k 仅用于界定选择容器的边界，本身不改。
@@ -59,7 +62,33 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         } finally { // 发生异常也检查注册状态。
             if (!hook.ready) first.unhook(); // 撤回未成对的注册，不改变宿主方法的结果。
         }
+        hook.observeGroups(loader, row); // 在普通文字绑定可用后才追加混排断组保护。
         TotEntry.log("普通文字绑定和换肤接口就绪，等待收发控件。"); // 注册成功与实际应用分开报告。
+    }
+
+    private void observeGroups(ClassLoader loader, Class<?> textType) { // 混排保护独立安装，失败仍可使用 TIM 的原始分组。
+        try { // 只匹配此版 TIM 处理单个原生分组的方法。
+            Class<?> processor = loader.loadClass("com.tencent.tim.aio.msglist.c"); // 不观察其他页面或通用列表。
+            Method finish = processor.getDeclaredMethod("e", List.class); // 宿主会复用这份临时列表，必须在清空前观察。
+            if (finish.getReturnType() != List.class) throw new NoSuchMethodException(); // 返回类型改变时不猜测替代方法。
+            Unhook watch = XposedBridge.hookMethod(finish, new XC_MethodHook() { // 不改分组方法的参数、返回值或原生标记。
+                private final AtomicBoolean warned = new AtomicBoolean(); // 防止异常组在滚动时反复输出日志。
+
+                @Override // 列表消费后可能为空，只在方法进入时同步检查。
+                protected void beforeHookedMethod(MethodHookParam param) { // 不把临时列表移交其他线程。
+                    if (!(param.args[0] instanceof List<?>)) return; // 非正常输入交还宿主处理。
+                    try { // 只依据相邻对象是否属于普通文字 UI 类型裁剪接缝。
+                        edges.observe((List<?>) param.args[0], textType); // 不读取文字、身份字段、时间值或其他会话数据。
+                    } catch (RuntimeException | LinkageError error) { // 宿主列表异常时不得阻断原生分组。
+                        if (warned.compareAndSet(false, true)) TotEntry.log("无法核对文字分界：" + error.getClass().getSimpleName()); // 不记录行对象及内容。
+                    }
+                }
+            });
+            if (watch == null) throw new IllegalStateException(); // 未取得注册回执不能宣称分界检测已启用。
+            TotEntry.log("文字与非文字行的分界检测已就绪。"); // 只报告能力状态，不报告出现过何种消息。
+        } catch (Exception | LinkageError error) { // 混排检测不可用时保持已成功注册的文字回调。
+            TotEntry.log("文字分界接口不可用，沿用 TIM 分组：" + error.getClass().getSimpleName()); // 区分原生分组回退和整个模块失效。
+        }
     }
 
     @Override // 在原方法执行前只记完整绑定的嵌套深度。
@@ -104,7 +133,8 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             skipped[side] = true; // 仅限制跳过日志，不阻止后续正常行生效。
             return; // 不在不确定的控件上仅改变字号或边距。
         }
-        BubblePosition position = BubblePosition.from(group.invoke(styles, row)); // 读取此刻行样式，不以同侧或出现顺序猜测同一人。
+        BubblePosition original = BubblePosition.from(group.invoke(styles, row)); // 保留 TIM 对换人、时间和独立消息的判断。
+        BubblePosition position = edges.resolve(row, original); // 只移除已确认跨越非文字行的连接，不增加宿主未给出的连接。
         float density = target.getResources().getDisplayMetrics().density; // 使用当前窗口密度而非模块设置页的密度。
         BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 复用工厂的分组外距，额外计算可测量的正文留白。
         int mode = target.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK; // 换肤时重新判断深浅模式。
