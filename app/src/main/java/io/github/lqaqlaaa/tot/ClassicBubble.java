@@ -10,16 +10,28 @@ final class ClassicBubble extends Shape { // 一个实例只服务一个方向�
     private final boolean outgoing; // 发送侧将尾巴镜像到右下方。
     private final float radius; // 保存按屏幕密度换算的目标圆角半径。
     private final BubblePosition position; // 固定组内位置，尺寸变化时仍按同一组接缝重绘。
+    private final int source; // 只保留宿主原始底色，供同一图形在切换主题时重新选色。
+    private final int applied; // 保存模块写入的颜色，用于识别宿主之后自行改过的画笔。
     private Path path = new Path(); // 在尺寸变化之间复用路径，避免滚动重绘时分配对象。
 
-    private ClassicBubble(boolean outgoing, float radius, BubblePosition position) { // 由工厂创建图形，避免调用方重复配置画笔。
+    private ClassicBubble(boolean outgoing, float radius, BubblePosition position, int source, int applied) { // 颜色快照随图形复制，不引用控件或消息。
+        this.source = source; // 原始填充不能被夜间转换后的深色覆盖。
+        this.applied = applied; // 保存生成图形时的实际填充，不在换肤时反推原色。
         this.outgoing = outgoing; // 固定物理方向，不随系统文字方向翻转。
         this.radius = radius; // 保留像素值以便在极窄气泡上等比缩小。
         this.position = position != null ? position : BubblePosition.SINGLE; // 缺少分组信息时回退为单条，避免误连相邻气泡。
     }
 
     static ShapeDrawable create(boolean outgoing, int fill, float radius, BubblePosition position) { // 按收发方向、填色、半径与组内位置创建背景。
-        ShapeDrawable bubble = new ShapeDrawable(new ClassicBubble(outgoing, radius, position)); // 每条气泡独享画笔和路径，按自身位置绘制。
+        return create(outgoing, fill, radius, position, fill); // 保留旧入口；没有单独原底的预览和其他调用以当前填色为准。
+    }
+
+    int sourceColor(int current) { // 只在画笔仍为模块写入值时取回原底。
+        return current == applied ? source : current; // 宿主后来改色或调低透明度时尊重当前画笔。
+    }
+
+    static ShapeDrawable create(boolean outgoing, int fill, float radius, BubblePosition position, int source) { // 分开传入本次绘制色和换肤前的宿主原底。
+        ShapeDrawable bubble = new ShapeDrawable(new ClassicBubble(outgoing, radius, position, source, fill)); // 各图形独立持有轮廓与两项不可变颜色。
         bubble.getPaint().setAntiAlias(true); // 让分数像素的圆角和尾尖保持平滑。
         bubble.getPaint().setColor(fill); // 填充主题或兼容分支选出的纯色。
         return bubble; // 宿主可继续沿用自身固有尺寸和边距。

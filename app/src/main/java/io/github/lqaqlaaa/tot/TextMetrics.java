@@ -54,6 +54,9 @@ final class TextMetrics { // 调用方在主线程换好底图和内距后使用
         float oldPx = view.getTextSize(); // 原始字号由公开接口按像素返回。
         float extra = view.getLineSpacingExtra(); // 改字号之前读取宿主额外行距。
         float multiplier = view.getLineSpacingMultiplier(); // 倍率与额外行距必须配对恢复。
+        boolean trim = view.getIncludeFontPadding(); // 在调整字号之前记录字体留白的原始状态。
+        boolean mayRespace = oldPx != px || trim; // 字号或字体留白变化可能连带重算行距。
+        if (mayRespace) undo.addLast(() -> view.setLineSpacing(extra, multiplier)); // 提前登记，字号写入抛错或恰好算到目标行距时也能最后还原。
         if (oldPx != px) { // 已是目标大小时不切换原来的字号单位。
             int unit = Build.VERSION.SDK_INT >= 30 ? view.getTextSizeUnit() : TypedValue.COMPLEX_UNIT_PX; // 旧系统没有公开单位时按原像素恢复。
             float old = Build.VERSION.SDK_INT >= 34 ? TypedValue.deriveDimension(unit, oldPx, display) : oldPx / TypedValue.applyDimension(unit, 1f, display); // 新版按曲线反算，旧版按对应单位的线性倍率还原。
@@ -61,13 +64,13 @@ final class TextMetrics { // 调用方在主线程换好底图和内距后使用
             undo.push(() -> view.setTextSize(unit, old)); // 原单位和数值成对交还，避免把像素当成缩放字号。
             view.setTextSize(TypedValue.COMPLEX_UNIT_SP, SIZE_SP); // 使用系统字号接口，不直接改画笔或重新设置文本。
         }
-        if (view.getIncludeFontPadding()) { // 去除字体首尾附加留白，不修改调用方设好的视图内距。
+        if (trim) { // 只撤销原先开启的字体附加留白，不改变视图四边内距。
             undo.push(() -> view.setIncludeFontPadding(true)); // 只对原本开启附加留白的控件登记恢复。
             view.setIncludeFontPadding(false); // 单行以自然字身和统一行框为基准。
         }
         int wanted = frame.extra(view.getPaint().getFontMetricsInt(null)); // 在目标字号生效后测量自然行距，较高字体不压缩。
         if (view.getLineSpacingExtra() != wanted || view.getLineSpacingMultiplier() != 1f) { // 不重复提交相同的排版参数。
-            undo.addLast(() -> view.setLineSpacing(extra, multiplier)); // 先撤销字号再还原行距，防止改回字号时重新计算行距。
+            if (!mayRespace) undo.addLast(() -> view.setLineSpacing(extra, multiplier)); // 只有未预登记的独立行距写入才需补记一次。
             view.setLineSpacing(wanted, 1f); // 仅补足多行之间的差距，不改变分行和选区策略。
         }
         int pixels = view.getMinHeight(); // 文字控件可能另有独立于视图下限的像素约束。
@@ -124,29 +127,33 @@ final class TextMetrics { // 调用方在主线程换好底图和内距后使用
         void apply(View view, float px, LineBox frame, int height, ArrayDeque<Undo> undo) throws Exception { // 快速控件不是标准文字控件，不能强制转换。
             float old = getSize != null ? ((Number) getSize.invoke(view)).floatValue() : ((Paint) paint.invoke(view)).getTextSize(); // 仅读取原像素字号，不持有宿主画笔。
             if (!Float.isFinite(old) || old < 0f) throw new IllegalStateException(); // 无效原值不能用于重绑前恢复。
+            boolean trim = getPad != null && setPad != null && Boolean.TRUE.equals(getPad.invoke(view)); // 把可恢复的字体留白状态读在字号写入之前。
+            boolean spacing = getExtra != null && getMultiplier != null && setSpacing != null; // 没有完整读写能力时不猜测原行距。
+            float extra = spacing ? ((Number) getExtra.invoke(view)).floatValue() : 0f; // 保留调整字号和留白之前的真实额外行距。
+            float multiplier = spacing ? ((Number) getMultiplier.invoke(view)).floatValue() : 1f; // 原倍率和额外行距必须来自同一份未修改的快照。
+            int original = getMin != null && setMin != null ? ((Number) getMin.invoke(view)).intValue() : -1; // 先保存可还原的像素下限，负值保留宿主计量模式。
+            boolean mayRespace = old != px || trim; // 调字号和去留白都可能触发控件内部重排行距。
+            if (spacing && mayRespace) undo.addLast(() -> setSpacing.invoke(view, extra, multiplier)); // 即使字号写入中途失败，也在字号回退后恢复原行距。
             if (old != px) { // 字号一致时不触发额外的控件重排。
                 undo.push(() -> setSize.invoke(view, TypedValue.COMPLEX_UNIT_PX, old)); // 快速接口返回的像素不能再次按字体比例放大。
                 setSize.invoke(view, TypedValue.COMPLEX_UNIT_SP, SIZE_SP); // 与标准路径使用同一个系统缩放字号。
             }
-            if (getPad != null && setPad != null && Boolean.TRUE.equals(getPad.invoke(view))) { // 只在开关可读写且原值开启时调整。
+            if (trim) { // 只在开关可读写且原值开启时调整。
                 undo.push(() -> setPad.invoke(view, true)); // 清理时恢复原字体留白。
                 setPad.invoke(view, false); // 不触碰视图内距和选择容器。
             }
-            if (paint != null && getExtra != null && getMultiplier != null && setSpacing != null) { // 任一读取能力缺失都不猜测多行参数。
-                float extra = ((Number) getExtra.invoke(view)).floatValue(); // 保存控件当前的额外行距。
-                float multiplier = ((Number) getMultiplier.invoke(view)).floatValue(); // 同时保存行距倍率。
+            if (paint != null && spacing) { // 没有自然字体度量时只保留恢复能力，不主动改多行排版。
                 float wanted = frame.extra(((Paint) paint.invoke(view)).getFontMetricsInt(null)); // 从新字号下的画笔获得自然行距。
-                if (extra != wanted || multiplier != 1f) { // 只改动与目标不一致的行距组合。
-                    undo.addLast(() -> setSpacing.invoke(view, extra, multiplier)); // 保证最后交还宿主行距组合。
+                float currentExtra = mayRespace ? ((Number) getExtra.invoke(view)).floatValue() : extra; // 联动后的额外行距只用于判定是否需要写入。
+                float currentMultiplier = mayRespace ? ((Number) getMultiplier.invoke(view)).floatValue() : multiplier; // 重新查询倍率，不覆盖恢复快照。
+                if (currentExtra != wanted || currentMultiplier != 1f) { // 以改字号后的实际排版而非旧值判断差异。
+                    if (!mayRespace) undo.addLast(() -> setSpacing.invoke(view, extra, multiplier)); // 单独调整行距时也登记且只登记一次逆操作。
                     setSpacing.invoke(view, wanted, 1f); // 不设置固定行数，较高字体仍能撑开多行布局。
                 }
             }
-            if (getMin != null && setMin != null) { // 独立像素下限与通用视图下限分开处理。
-                int original = ((Number) getMin.invoke(view)).intValue(); // 读取旧值而不依赖具体的宿主密度。
-                if (original >= 0 && original != height) { // 负数可能代表其他计量模式，不擅自切换。
-                    undo.push(() -> setMin.invoke(view, original)); // 清理时还原原始像素下限。
-                    setMin.invoke(view, height); // 子层只用行框，同层使用含间距的总下限。
-                }
+            if (original >= 0 && original != height) { // 不覆盖负数表示的其他下限模式。
+                undo.push(() -> setMin.invoke(view, original)); // 还原字号调整前记录的宿主像素下限。
+                setMin.invoke(view, height); // 子层只用行框，同层使用含间距的总下限。
             }
         }
     }

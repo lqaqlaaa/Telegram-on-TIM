@@ -70,6 +70,11 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         } catch (Exception | LinkageError error) { // 隔离宿主绑定签名变化，不让正文适配阻断工厂注册。
             log("普通文字接口不可用，将尝试气泡工厂：" + error.getClass().getSimpleName()); // 区分间距未生效与整个模块未加载。
         }
+        try { // 行级装饰独立于文字和工厂，即使模板不匹配也保留基础气泡。
+            ChatRows.install(loader, owner, style); // 在原生整行绑定收尾处理媒体、昵称、头像和时间。
+        } catch (Exception | LinkageError error) { // 限制行级适配故障的影响范围。
+            log("聊天行接口不可用，仍尝试基础气泡：" + error.getClass().getSimpleName()); // 不输出宿主异常内容。
+        }
         try { // 两个工厂仍要求同时注册成功，避免仅装配单侧回调。
             installFactories(owner, style); // 为直接使用原生工厂的消息保留原有适配入口。
         } catch (Exception | LinkageError error) { // 不撤销已独立完成的普通文字适配。

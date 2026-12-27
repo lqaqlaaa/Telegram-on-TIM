@@ -24,7 +24,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     private final Method self; // 根据当前行的布尔方向选择左右，不取发送者信息。
     private final Method group; // 复用 TIM 已有的同人分组结果。
     private final Object styles; // 只保留宿主无参样式工具的单例。
-    private final ThreadLocal<Integer> depth = new ThreadLocal<>(); // 只计数同线程嵌套绑定，不跨行保留状态。
+    private final BindDepth depth = new BindDepth(); // 在主线程按组件身份合并完整绑定与换肤，不吞掉其他组件的回调。
     private final boolean[] applied = new boolean[4]; // 日夜收发分别报告，换肤不沿用首次状态。
     private final boolean[] skipped = new boolean[2]; // 每侧只报告一次特殊背景，避免滚动时重复记录。
     private boolean failed; // 只记录首个回调异常，不打印异常消息或堆栈。
@@ -89,10 +89,8 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
 
     @Override // 在最外层绑定或独立换肤前恢复旧样式。
     protected void beforeHookedMethod(MethodHookParam param) { // 先清理上一条，随后由 TIM 写入新的原生基线。
-        if (Looper.myLooper() != Looper.getMainLooper()) return; // 异步预处理禁止修改 Android 控件。
-        Integer count = depth.get(); // 判断是否已经处于完整绑定中。
-        if (bind.equals(param.method)) depth.set(count == null ? 1 : count + 1); // 配对记录完整绑定嵌套。
-        else if (count != null) return; // 完整绑定内部的换肤不能重复恢复。
+        if (!ready || Looper.myLooper() != Looper.getMainLooper()) return; // 注册未完成或异步预处理时不读写主线程绑定状态。
+        if (!depth.enter(param.thisObject)) return; // 同一组件的内层回调只计数，不重复还原；其他组件仍可独立换肤。
         try { // 清理失败也不能阻止原生绑定。
             TextBinding.reset(param.thisObject); // 去除旧行的字体下限、内缩和测量监听。
         } catch (RuntimeException | LinkageError error) { // 仅记录异常类型。
@@ -102,19 +100,18 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     }
 
     @Override // 同时处理完整绑定收尾和独立皮肤刷新。
-    protected void afterHookedMethod(MethodHookParam param) { // 异常路径也先解除绑定计数，不能让后续行一直被跳过。
-        if (Looper.myLooper() != Looper.getMainLooper()) return; // 不将延迟任务投递到可能已复用的行。
-        Integer count = depth.get(); // 检查当前 G 是否被 f 包含。
-        if (bind.equals(param.method)) { // 只有完整绑定配对递减。
-            if (count == null || count <= 1) depth.remove(); // 最后一层返回时清理计数。
-            else depth.set(count - 1); // 内层完整绑定返回时保留外层的范围。
-        } else if (count != null) return; // G 位于完整绑定中时只在 f 收尾应用一次。
-        if (!ready || param.hasThrowable() || param.args[0] == null) return; // 不干预注册中、失败或空行。
-        try { // 将宿主接口或绘制异常限制在本条 UI 适配内。
-            apply(param.thisObject, param.args[0]); // 同步使用本次控件和方向，返回后不保存行对象。
+    protected void afterHookedMethod(MethodHookParam param) { // 在本组件最外层收尾，处理完成后再释放深度。
+        if (Looper.myLooper() != Looper.getMainLooper()) return; // 异步路径没有配对登记，不能触碰主线程计数。
+        Object content = param.thisObject; // 仅按组件身份配对，不用消息行作为索引。
+        try { // 所有提前返回和异常都必须经过退出逻辑。
+            if (!ready || !depth.outermost(content)) return; // 内层完整绑定和换肤都留给最外层统一安装。
+            if (param.hasThrowable() || param.args[0] == null) return; // 不覆盖绑定失败或空行的宿主状态。
+            apply(content, param.args[0]); // 安装期间仍保留本层深度，防止同步回调再次登记同一组件。
         } catch (Exception | LinkageError error) { // 不将反射细节或消息内容带到日志。
-            if (!failed) TotEntry.log("普通文字适配异常，请核对 TIM 版本及其他气泡模块：" + error.getClass().getSimpleName()); // 定位异常属于正文而非工厂。
+            if (!failed) TotEntry.log((bind.equals(param.method) ? "普通文字绑定" : "普通文字换肤") + "适配异常：" + error.getClass().getSimpleName()); // 区分失败入口，不记录正文。
             failed = true; // 防止异常刷屏。
+        } finally { // 无论宿主失败、适配失败还是正常返回都配对退出。
+            depth.exit(content); // 仅在本组件最外层返回后释放其身份，不干扰其他组件。
         }
     }
 
@@ -143,32 +140,43 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         if (box == null) return; // 无有效像素时不得只改变文字。
         boolean night = HostPalette.night(target.getContext()); // 跟随 TIM 应用内主题而非仅系统模式。
         int fill = HostPalette.fill(outgoing, night, source); // 保留正文、链接和选区颜色。
-        ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position); // 新建独立形状，避免复用上条消息的方向和尾部。
+        ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position, source); // 保留换色前的宿主原底，复用时仍按当前主题选色。
         LayerDrawable background = new LayerDrawable(new Drawable[]{bubble}); // 不照搬旧图层四边的 10 dp 内缩。
         background.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只留纵向间距，物理尾侧空间由正文内距承担。
-        int left = target.getPaddingLeft(); // 保存宿主左内距，仅在本次失败时恢复。
-        int top = target.getPaddingTop(); // 保存宿主上内距，不作为新值的计算基数。
-        int right = target.getPaddingRight(); // 保存宿主右内距，避免失败后残留尾侧补偿。
-        View surfaceView = target; // 闭包仅捕获已选定的视图，不持有行数据。
-        int bottom = target.getPaddingBottom(); // 保存宿主下内距以成组恢复。
-        try { // 背景可能自带 padding，因此先写背景再定最终内距。
-            target.setBackground(background); // 只替换本次实际承担背景的那一层。
-            target.setPadding(box.left, box.top, box.right, box.bottom); // 将留白纳入控件测量，让换行与高度计算使用同一可用宽度。
-            Runnable undo = TextMetrics.apply(target, text, box); // 按实际字体行框统一可见高度并保存原值。
-            new TextBinding(content, target, text, position, box, () -> { // 在下一条消息绑定前成组恢复控件。
-                try { // 尺寸与背景分开恢复，避免一个失败阻断另一个。
+        View surfaceView = target; // 恢复闭包只持有本轮的控件和样式快照，不捕获消息行。
+        Padding prior = new Padding(surfaceView); // 在替换底图前同时保存四边和相对内距模式。
+        Runnable pending = null; // 字体调整完成但监听尚未登记时，由创建方负责撤回。
+        TextBinding installed = null; // 区分登记中断和行级附加处理失败，避免重复还原。
+        boolean padded = false; // 写内距中途失败时四边可能不完整，不能只按最终值识别。
+        try { // 先处理可能自带内距的背景，再写最终排版。
+            surfaceView.setBackground(background); // 只替换本次实际承担背景的那一层。
+            surfaceView.setPadding(box.left, box.top, box.right, box.bottom); // 以绝对四边写入本次分组对应的间距。
+            padded = true; // 此后只有仍匹配模块值的内距才允许撤销。
+            Runnable undo = TextMetrics.apply(surfaceView, text, box); // 同步取得可一次性执行的文字恢复操作。
+            pending = undo; // 登记构造失败时也要撤销已经成功的字号和行距。
+            installed = new TextBinding(content, surfaceView, text, position, box, () -> { // 登记成功后恢复责任移交给当前绑定。
+                try { // 即使某个文字属性无法恢复，也继续交还背景和内距。
                     undo.run(); // 撤销字号、行距和最小尺寸覆盖。
-                } finally { // 宿主已换图时不得把旧背景覆盖回来。
-                    if (surfaceView.getBackground() == background) { // 只撤销本次写入的独立图层。
-                        surfaceView.setBackground(old); // 先交还原始 Drawable。
-                        surfaceView.setPadding(left, top, right, bottom); // 再恢复底图可能改写的四边内距。
-                    }
+                } finally { // 分别核对背景和内距，避免只换图后遗留上一条的间距。
+                    prior.restore(surfaceView, old, background, box, false); // 仅撤回仍属于本次模块写入的属性。
                 }
             });
-        } catch (Exception | LinkageError error) { // 非预期的宿主控件拒绝写入时恢复原布局。
-            target.setBackground(old); // 先还原宿主背景对象，不改动其共享内容。
-            target.setPadding(left, top, right, bottom); // 恢复更换背景之前记录的实际内距。
-            throw error; // 交给外层输出一次脱敏诊断。
+            ChatRows.text(row, TextBinding.find(content)); // 登记完成后同步交付本次行和绑定，不额外保留消息行。
+        } catch (Exception | Error failure) { // 字体、监听登记或行级附加处理失败时撤销已完成的部分。
+            try { // 清理失败只作为补充信息，不覆盖原失败原因。
+                if (installed != null) { // 已登记的绑定必须先清理行级附加内容和监听。
+                    if (TextBinding.find(content) == installed) TextBinding.reset(content); // 保证不会误撤后来接管此组件的新绑定。
+                } else { // 登记尚未成功，没有绑定可以代为执行恢复。
+                    try { // 字体调整内部失败时已经自行回退，只有成功返回的操作需要执行。
+                        if (pending != null) pending.run(); // 登记阶段失败也恢复字号、行距和高度。
+                    } finally { // 字体清理异常不能让底图和内距继续残留。
+                        prior.restore(surfaceView, old, background, box, !padded); // 兼容背景或内距写到一半即失败的情况。
+                    }
+                }
+            } catch (RuntimeException | Error cleanup) { // 继续向外报告最初引起回退的异常。
+                if (cleanup != failure) failure.addSuppressed(cleanup); // 附加清理错误时防止异常自引用。
+            }
+            throw failure; // 交给外层输出一次脱敏诊断。
         }
         int key = side + (night ? 2 : 0); // 同一方向的日夜模式分别去重。
         if (!applied[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "夜间" : "日间") + (fill == source ? "正文底色不变，已调整轮廓和行高。" : "正文已改色并调整轮廓和行高。")); // 同色不冒充改色。
@@ -176,6 +184,42 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         if (!grouped && position != BubblePosition.SINGLE) { // 一次确认宿主确实交付了分组样式。
             grouped = true; // 不记录后续分组或消息顺序。
             TotEntry.log("检测到 TIM 连续消息分组，已按组内位置绘制。"); // 便于区分只收到单条与绘制未命中。
+        }
+    }
+
+    private static final class Padding { // 保存四边及其坐标模式，不持有控件、组件或行对象。
+        private final boolean relative; // 区分起止方向内距与物理左右内距。
+        private final int first; // 相对模式为起始侧，绝对模式为左侧。
+        private final int top; // 保存上方内距。
+        private final int last; // 相对模式为结束侧，绝对模式为右侧。
+        private final int bottom; // 保存下方内距。
+
+        Padding(View view) { // 保存当前内距而不是从 Drawable 推算控件的设置。
+            relative = view.isPaddingRelative(); // 先确认模式，避免恢复时丢失布局方向语义。
+            first = relative ? view.getPaddingStart() : view.getPaddingLeft(); // 按原坐标系记录第一侧。
+            top = view.getPaddingTop(); // 上方不受布局方向影响。
+            last = relative ? view.getPaddingEnd() : view.getPaddingRight(); // 保留原始起止关系，兼容方向切换。
+            bottom = view.getPaddingBottom(); // 下方内距与上方独立保存。
+        }
+
+        private void write(View view) { // 原样交还四边和方向设置。
+            if (relative) view.setPaddingRelative(first, top, last, bottom); // 起止侧继续随宿主布局方向变化。
+            else view.setPadding(first, top, last, bottom); // 物理内距不因文字方向镜像。
+        }
+
+        void restore(View view, Drawable original, Drawable applied, BubbleLayout box, boolean partial) { // 必须在换回原背景之前判定内距归属。
+            boolean ownBackground = view.getBackground() == applied; // 宿主已经换图时不得用旧图覆盖。
+            boolean ownPadding = !view.isPaddingRelative() && view.getPaddingLeft() == box.left && view.getPaddingTop() == box.top && view.getPaddingRight() == box.right && view.getPaddingBottom() == box.bottom; // 只接管仍与模块绝对四边完全一致的内距。
+            if (!ownBackground) { // 换图与改内距是两个独立操作。
+                if (ownPadding) write(view); // 宿主仅更换背景时仍需撤回旧行内距。
+                return; // 保留宿主的新图和已经重设的内距。
+            }
+            Padding keep = partial || ownPadding ? this : new Padding(view); // 已改内距先另存，避免换回原图时被其自带内距覆盖。
+            try { // 先还原本次覆盖的背景对象。
+                view.setBackground(original); // 不修改原图的共享内容。
+            } finally { // 即使原图带有内距或写入异常，也尝试交还选定的四边。
+                keep.write(view); // 仅在模块仍持有内距或写入未完时使用绑定前的快照。
+            }
         }
     }
 
@@ -189,7 +233,9 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             if (!plain(base)) return Color.TRANSPARENT; // 内层也必须完全不透明且无动态状态。
         }
         if (base.getClass() == ColorDrawable.class) return ((ColorDrawable) base).getColor(); // 支持不经过 e/g 工厂的直接纯色背景。
-        if (base.getClass() == ShapeDrawable.class && ((ShapeDrawable) base).getShape() instanceof ClassicBubble) return ((ShapeDrawable) base).getPaint().getColor(); // 允许本模块工厂结果进入正文测量步骤。
+        if (base.getClass() == ShapeDrawable.class && ((ShapeDrawable) base).getShape() instanceof ClassicBubble classic) { // 仅模块自身的图形带有原底快照。
+            return classic.sourceColor(((ShapeDrawable) base).getPaint().getColor()); // 避免夜间颜色被当作日间原底，同时尊重宿主后续改色。
+        }
         if (base.getClass() != GradientDrawable.class) return Color.TRANSPARENT; // 保留位图、气泡挂件及未知皮肤。
         GradientDrawable shape = (GradientDrawable) base; // 检查未经过工厂替换的宿主矩形。
         ColorStateList colors = shape.getColor(); // 渐变底图不提供可用的纯色填充。

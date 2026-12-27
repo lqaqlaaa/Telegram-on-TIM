@@ -76,7 +76,7 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
         }
         boolean night = HostPalette.night(context); // 优先使用 TIM 实际主题，独立换肤后立即更新。
         int fill = HostPalette.fill(outgoing, night, source); // 夜间亮底也需要转换，原色仅用于兼容判断。
-        ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, radius, position); // 仅独立消息和组末绘尾。
+        ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, radius, position, source); // 保留工厂原底，正文复用夜间图形时可按新主题重新选色。
         bubble.setIntrinsicWidth(base.getIntrinsicWidth()); // 不改变宿主依据背景测量得到的宽度。
         bubble.setIntrinsicHeight(base.getIntrinsicHeight()); // 保留原有固有高度，包括未指定时的负值。
         Rect padding = new Rect(); // 仅在生成背景时读取一次原形状内边距。

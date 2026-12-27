@@ -97,6 +97,8 @@ public final class SettingsActivity extends Activity { // 只管理模块本地�
         LinearLayout help = card(body, surface); // 将操作方法与配置状态区分开。
         help.addView(text("如何生效", 16, accent, true)); // 标明需要在模块外完成的操作。
         help.addView(text("在 LSPosed 中启用模块并勾选 TIM。每次更改后，请完全退出并重启 TIM。本页无法确认实际显示效果。", 15, ink, false)); // 说明保存不等同于目标应用已读取。
+        help.addView(text("同一开关也控制引用、图片和视频样式、群昵称、头像随动及消息时间。时间按本地时区显示，空间不足时会另起一行或保留原样。", 15, ink, false)); // 说明开关实际作用和时间避让规则。
+        help.addView(text("仅使用当前行的显示信息，不读取聊天正文或记录昵称、账号和消息时间。可在 LSPosed 日志中搜索 [TOT] 查看生效情况。", 15, ink, false)); // 说明运行诊断的用途与隐私边界。
         TextView conflict = text("气泡模块冲突", 16, accent, true); // 为兼容性提示建立独立标题。
         conflict.setPadding(0, dp(16), 0, 0); // 把兼容性提示与重启说明隔开。
         help.addView(conflict); // 在同一滚动页内展示冲突标题。

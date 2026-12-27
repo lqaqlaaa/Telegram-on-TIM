@@ -1,11 +1,14 @@
 package io.github.lqaqlaaa.tot; // 仅存放本模块对单个文字视图的临时布局。
 
 import android.view.View; // 让绑定的寿命不超过控件本身。
-import java.lang.ref.WeakReference; // 防止索引的值经控件反向持有页面。
-import java.util.WeakHashMap; // 让已经销毁的组件自动退出索引。
+import java.lang.ref.Reference; // 接收回收队列中已经失效的组件键。
+import java.lang.ref.ReferenceQueue; // 在访问索引时清理失去组件的弱键。
+import java.lang.ref.WeakReference; // 键和值均不通过全局索引保活页面。
+import java.util.HashMap; // 使用与绑定深度相同的组件身份语义，避免不同实例相互覆盖。
 
 final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线程读取和还原排版。
-    private static final WeakHashMap<Object, WeakReference<TextBinding>> ACTIVE = new WeakHashMap<>(); // 以文字组件而非消息对象检索当前绑定。
+    private static final ReferenceQueue<Object> EXPIRED = new ReferenceQueue<>(); // 仅接收正式登记的弱组件键。
+    private static final HashMap<ContentKey, WeakReference<TextBinding>> ACTIVE = new HashMap<>(); // 按组件而非消息行索引正在显示的布局。
     private static int measured; // 同一分组位置只输出一次真实控件几何。
     final View target; // 当前承载底图的正文或中间容器。
     final View text; // 实际提供排版的文字视图。
@@ -19,21 +22,68 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
         this.position = position; // 诊断按当前消息组位置去重。
         this.box = box; // 保存本次布局的绝对尺寸。
         this.restore = restore; // 清理操作随视图回收，不放入全局强引用。
-        target.addOnLayoutChangeListener(this); // 由视图持有绑定，避免弱值在显示途中消失。
-        ACTIVE.put(content, new WeakReference<>(this)); // 不让模块索引保活组件或会话。
+        if (content == null || find(content) != null) throw new IllegalStateException(); // 已有快照必须先还原，不允许覆盖仍在监听的绑定。
+        ContentKey key = new ContentKey(content, EXPIRED); // 正式登记的键在组件被回收后自动进入清理队列。
+        try { // 把添加监听和发布索引视作同一次登记。
+            target.addOnLayoutChangeListener(this); // 由视图持有绑定，避免弱值在显示途中消失。
+            ACTIVE.put(key, new WeakReference<>(this)); // 索引只保留弱值，恢复操作由控件持有。
+        } catch (RuntimeException | Error failure) { // 监听或索引登记失败时不能留下半个绑定。
+            ACTIVE.remove(key); // 撤销可能已经完成的索引写入。
+            try { // 即使添加监听中途失败，也尝试移除本次实例。
+                target.removeOnLayoutChangeListener(this); // 仅清理本次监听，不影响宿主或其他组件。
+            } catch (RuntimeException | Error cleanup) { // 保留原登记异常，让调用方继续撤回其余属性。
+                if (cleanup != failure) failure.addSuppressed(cleanup); // 避免对同一异常重复附加自身。
+            }
+            throw failure; // 布局与字体尚未交接，由创建方负责撤回。
+        }
     }
 
     static TextBinding find(Object content) { // 仅读取还存活的布局快照。
-        WeakReference<TextBinding> ref = ACTIVE.get(content); // 没有应用样式的行不在表内。
-        return ref == null ? null : ref.get(); // 旧页面已回收时不恢复任何 UI。
+        return lookup(content, false); // 关联行级显示时保留索引，供下次重绑清理。
+    }
+
+    private static TextBinding lookup(Object content, boolean remove) { // 查找和注销都按同一实例身份执行。
+        Reference<?> expired; // 暂存队列返回的失效弱键。
+        while ((expired = EXPIRED.poll()) != null) ACTIVE.remove(expired); // 移除原键，避免页面销毁后长期累积失效条目。
+        if (content == null) return null; // 未知组件既不查找也不清理其他行。
+        ContentKey key = new ContentKey(content, null); // 临时查找键无需进入回收队列。
+        WeakReference<TextBinding> ref = remove ? ACTIVE.remove(key) : ACTIVE.get(key); // 还原前先注销，重入时不会二次清理。
+        return ref == null ? null : ref.get(); // 回收后的旧视图不再参与布局恢复。
     }
 
     static void reset(Object content) { // 在宿主写入下一行数据之前调用。
-        TextBinding old = find(content); // 取出上一轮真正生效的绑定。
-        if (old == null) return; // 初次绑定无任何旧值。
-        ACTIVE.remove(content); // 先注销，防止清理时的重入重复恢复。
-        old.target.removeOnLayoutChangeListener(old); // 旧布局不参与新行测量。
-        old.restore.run(); // 恢复上一轮改过的尺寸和底图。
+        TextBinding old = lookup(content, true); // 仅取走当前组件的旧绑定。
+        if (old == null) return; // 初次绑定或重复清理无需修改视图。
+        try { // 即使宿主控件拒绝移除监听，也不能跳过其余还原。
+            old.target.removeOnLayoutChangeListener(old); // 不让旧监听参与恢复时触发的布局。
+        } finally { // 行级附加布局使用文字基线，必须先于文字撤回。
+            try { // 隔离行级清理异常，保证基础布局始终有机会恢复。
+                ChatRows.resetText(old); // 只交付旧绑定，不保存消息行对象。
+            } finally { // 释放行级调整之后再还原本轮文字属性。
+                old.restore.run(); // 恢复字号、行距、尺寸及仍属于本模块的背景和内距。
+            }
+        }
+    }
+
+    private static final class ContentKey extends WeakReference<Object> { // 组件的值相等或普通散列改变都不能串用布局快照。
+        private final int hash; // 缓存稳定的实例散列，回收后仍能从原桶移除。
+
+        ContentKey(Object content, ReferenceQueue<Object> queue) { // 登记时传回收队列，临时查找时传空值。
+            super(content, queue); // 不让键延长组件的存活期。
+            hash = System.identityHashCode(content); // 与 BindDepth 的身份语义一致，不调用宿主散列方法。
+        }
+
+        @Override // 保持弱键生命周期内的散列一致。
+        public int hashCode() { // 不读取可能已经失效的引用。
+            return hash; // 将同一个组件定位到同一个桶。
+        }
+
+        @Override // 同一存活实例才可跨键匹配。
+        public boolean equals(Object other) { // 比较引用身份，不使用宿主的值相等规则。
+            if (this == other) return true; // 失效键仍可通过自身从回收队列清理。
+            Object current = get(); // 仅在本次比较期间保留强引用。
+            return current != null && other instanceof ContentKey key && current == key.get(); // 排除失效键之间的空值误匹配。
+        }
     }
 
     @Override // 监听布局完成，不把成功赋值当作屏幕测量。
