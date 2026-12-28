@@ -27,7 +27,6 @@ import android.widget.TextView; // 直接呈现纯文本，不解析外来布局
 import java.time.Instant; // 把有效纪元秒转换为日期。
 import java.time.ZoneId; // 分组和显示共享本轮时区。
 import java.time.format.DateTimeFormatter; // 复用不可变日期格式器。
-import java.util.ArrayList; // 将可显示的时间线行复制到本页集合。
 import java.util.Collections; // 发布只读的列表版本。
 import java.util.List; // 约束消息和分组行的顺序。
 import java.util.Locale; // 固定中文日期格式。
@@ -48,6 +47,7 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
     private final AtomicLong version = new AtomicLong(); // 每次发布快照分配递增序号。
     private final LinearLayout header, composer; // 标题区和编辑区不随列表一起回收。
     private final TextView title, status, send; // 保存页面级文字和发送入口。
+    private final TextView readOnlyNotice; // 只读提示独占底栏，不覆盖会话状态或历史列表。
     private final EditText draft; // 所有状态共用同一个输入框。
     private final ListView messages; // 保留滚动和可见子项。
     private final TimelineAdapter adapter = new TimelineAdapter(); // 单个适配器负责本页的行回收。
@@ -58,6 +58,7 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
     private ZoneId zone = ZoneId.systemDefault(); // 时间线首次发布前使用本地时区。
     private Appearance style = Appearance.current(); // 读模块内存配置，不访问布局资源。
     private boolean dark, canSend; // 区分本轮主题和桥授予的发送能力。
+    private boolean readOnly; // 只允许由本页的创建方永久开启，不随快照变化。
     private String submitted; // 只跟踪最近一次用户实际提交的原文。
 
     StandaloneChatView(Context context, Actions actions) { // 入口只需上下文和会话动作。
@@ -113,6 +114,14 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         send = action("发送", this::sendDraft); // 仅由用户操作触发提交。
         composer.addView(send, dp(64), dp(48)); // 保持发送触摸区域稳定。
         page.addView(composer, FULL, WRAP); // 输入栏在键盘上方按内容增高。
+        readOnlyNotice = label(13); // 只读提示是独立文字栏，不插入消息列表。
+        readOnlyNotice.setText("仅查看聊天记录，暂不支持发送"); // 明确说明本页能力，不误导用户可以重试。
+        readOnlyNotice.setGravity(Gravity.CENTER); // 在可用宽度内居中，字体放大时允许自然换行。
+        readOnlyNotice.setPadding(dp(12), dp(10), dp(12), dp(10)); // 让提示与历史列表和屏幕边缘保持间距。
+        readOnlyNotice.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES); // 让读屏将纯文字作为独立提示读取。
+        readOnlyNotice.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE); // 切换时不打断正在朗读的内容。
+        readOnlyNotice.setVisibility(GONE); // 普通页面不占位，也不朗读这条提示。
+        page.addView(readOnlyNotice, FULL, WRAP); // 只读时在原输入栏位置显示，不遮挡加载、错误或空态。
         draft.addTextChangedListener(new TextWatcher() { // 仅更新动作可用性，绝不在输入过程中发消息。
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { /* 修改前保留当前按钮状态。 */ }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { /* 等输入法完成本次编辑后再判断。 */ }
@@ -168,8 +177,26 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         actions.back(); // 外部决定如何退出当前会话。
     }
 
+    void showReadOnly() { // 由创建方在主线程调用；本页没有恢复可写的入口。
+        if (readOnly) return; // 重复调用不重新触发焦点或布局变化。
+        readOnly = true; // 先封住按钮和输入法共用的发送入口，再切换控件。
+        if (draft.hasFocus() && draft.getWindowToken() != null) { // 仅收起由本页编辑器占用的键盘。
+            InputMethodManager ime = getContext().getSystemService(InputMethodManager.class); // 通过系统服务关闭当前输入法。
+            if (ime != null) ime.hideSoftInputFromWindow(draft.getWindowToken(), 0); // 在编辑器仍持有窗口焦点时请求收起。
+        }
+        draft.setShowSoftInputOnFocus(false); // 不再允许本页草稿框唤起软键盘。
+        draft.setOnEditorActionListener(null); // 移除原有输入法发送动作，迟到的回调仍受只读门槛约束。
+        draft.setEnabled(false); // 停止编辑但不改动已有草稿内容。
+        draft.setFocusable(false); // 不再进入硬件键盘导航或接管输入焦点。
+        submitted = null; // 不让切换前的迟到确认改动隐藏的草稿。
+        updateSend(); // 现在及后续快照都不能重新启用提交按钮。
+        composer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS); // 输入框和发送按钮退出无障碍遍历。
+        composer.setVisibility(GONE); // 整个输入栏腾出布局空间。
+        readOnlyNotice.setVisibility(VISIBLE); // 仅展示只读能力说明，不改动会话状态和时间线。
+    }
+
     private boolean writable() { // 判断当前快照和草稿是否同时允许发送。
-        if (!canSend) return false; // 禁用发送不意味着禁用编辑或清除草稿。
+        if (readOnly || !canSend) return false; // 永久只读优先于快照；普通页临时禁发时仍保留输入和草稿。
         Editable text = draft.getText(); // 直接读取文本，避免每次按键复制整篇草稿。
         for (int i = 0; i < text.length(); i++) { // 找到首个非空白字符即可结束。
             char ch = text.charAt(i); // 逐字符判断普通及全角空白。
@@ -214,32 +241,22 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
             return; // 失效数据不送入时间线。
         }
         zone = ZoneId.systemDefault(); // 以同一时区计算分组、日期和时钟。
-        List<ChatTimeline.Row> next = new ArrayList<>(); // 尚未验证的中间结果不影响滚动中的旧行。
+        List<ChatTimeline.Row> next; // 完整时间线验证通过后才替换当前列表。
         try { // 将数据异常限制在独立页面内。
-            boolean pendingDay = false; // 略过当天首条时，将日期交给之后首条可信的可见文本。
-            for (ChatTimeline.Row row : ChatTimeline.rows(snapshot.messages(), snapshot.group(), zone)) { // 先保留真实顺序和非文本消息造成的断组。
-                ChatState.Message item = row.message(); // 只读取约定的消息字段。
-                pendingDay |= row.newDay(); // 不让当天最早的非文本消息吞掉日期分隔。
-                if (item.kind() != ChatState.Kind.TEXT || TextUtils.isEmpty(item.body())) continue; // 本批只显示真实文本，不补造占位消息。
-                if (pendingDay && item.seconds() > 0L) { // 未知时间不能替代可靠日期。
-                    next.add(row.newDay() ? row : new ChatTimeline.Row(item, row.joinPrevious(), row.joinNext(), row.showSender(), true)); // 仅转移分隔位，不修改消息及其分组。
-                    pendingDay = false; // 同一日期只补一次分隔。
-                } else { // 普通文本或时间未知的消息不需要补标记。
-                    next.add(row); // 不修改原来的消息顺序与字段。
-                }
-            }
+            next = ChatTimeline.rows(snapshot.messages(), snapshot.group(), zone); // 原样接收只读时间线，不重排或替换任何真实行。
+            if (next.size() != snapshot.messages().size()) throw new IllegalStateException(); // 行数不符属于显示失败，不能冒充空会话或悄悄丢弃记录。
         } catch (RuntimeException invalid) { // 异常详情可能含会话信息，不直接输出。
             replace(Collections.emptyList()); // 不发布半份或已过期的消息集合。
             showState(snapshot.title(), "消息无法显示，请刷新重试", false); // 保持返回和刷新入口可用。
             return; // 不使用错误状态授予发送能力。
         }
-        replace(Collections.unmodifiableList(next)); // 适配器只读取本页冻结的行集合。
+        replace(next); // 直接使用原行的日期、接缝和昵称标志。
         String note = snapshot.status(); // 优先展示外层提供的用户可读说明。
         if (TextUtils.isEmpty(note)) { // 外层未附说明时提供真实的状态提示。
             note = switch (snapshot.phase()) { // 明确区分加载、失败和已完成。
                 case LOADING -> "正在加载消息…"; // 刷新已有消息时可在列表上方继续提示。
                 case ERROR -> "消息加载失败，请刷新重试"; // 提示可执行的恢复动作。
-                case READY -> !rows.isEmpty() ? "" : snapshot.messages().isEmpty() ? "暂无消息" : "暂无可显示的文本消息"; // 无文本不等同于空会话。
+                case READY -> rows.isEmpty() ? "暂无消息" : ""; // 只有真实零行才进入空态，不支持的行也占原位置。
             };
         }
         showState(snapshot.title(), note, snapshot.phase() == ChatState.Phase.READY && snapshot.canSend()); // 非就绪或桥禁发时仅允许编辑。
@@ -291,6 +308,8 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         setBackgroundColor(dark ? 0xFF17212B : 0xFFD6E4E8); // 整页使用不透明背景，加载和故障时同样覆盖。
         header.setBackgroundColor(dark ? 0xFF242F3D : 0xFF517DA2); // 经典蓝色导航栏与深蓝模式分别着色。
         composer.setBackgroundColor(dark ? 0xFF242F3D : Color.WHITE); // 编辑区域与消息背景分隔。
+        readOnlyNotice.setBackgroundColor(dark ? 0xFF242F3D : Color.WHITE); // 只读栏与普通输入栏沿用同一套明暗底色。
+        readOnlyNotice.setTextColor(dark ? 0xFFBCD5EA : 0xFF345369); // 浅色、深色主题都能清晰辨认只读提示。
         status.setTextColor(dark ? 0xFFBCD5EA : 0xFF345369); // 保持提示在两种背景下可辨认。
         draft.setTextColor(dark ? Color.WHITE : 0xFF17212B); // 输入文字跟随主题。
         draft.setHintTextColor(dark ? 0xFF9BAEC0 : 0xFF657B8B); // 提示色弱于实际输入。
@@ -390,17 +409,30 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
             sender.setText(named ? item.senderName() : null); // 隐藏时顺带清除上一条昵称。
             sender.setVisibility(named ? VISIBLE : GONE); // 私聊、发送侧和连续消息不占昵称空间。
             sender.setTextColor(light ? 0xFF26729F : 0xFF8BD1FF); // 昵称根据本行实际底色选择强调色。
-            body.setTextColor(ink); // 自选底色和系统深色均使用可辨认正文。
-            body.setText(item.body()); // 不解析 HTML、不自动发起链接请求。
+            boolean textKind = item.kind() == ChatState.Kind.TEXT; // 只有数据契约明确标为文字才允许读取正文。
+            String text = textKind ? item.body() : null; // 未支持类型的正文不读取，也不拼入界面提示。
+            boolean hasBody = hasMessageText(text); // 缺失或纯空白文本仍保留真实行，只改其展示内容。
+            body.setTextSize(hasBody ? 16 : 13); // 每次重绑重设字号，较小字号将说明与普通正文区分。
+            body.setTextColor(ink); // 正文和说明均保持与实际气泡底色的对比。
+            body.setText(hasBody ? text : (textKind ? "此消息无可显示的文本" : "暂不支持此消息类型")); // 只显示已分类的原文或本页固定文案，不冒充媒体内容。
             String stamp = MessageClock.format(item.seconds(), zone, style.clock); // 遵循模块时分、秒、十二小时和隐藏选项。
             clock.setText(stamp); // 无效或禁用时间清掉旧标记。
             clock.setTextColor(MessageClock.timeColor(out, fill, ink)); // 与官方主题时间色和自定义气泡对比规则一致。
             clock.setVisibility(stamp == null ? GONE : VISIBLE); // 关闭时间后不给空标签留位。
             long seconds = item.seconds(); // 日期只接受契约规定的秒值。
-            boolean dated = row.newDay() && seconds >= 946684800L && seconds < 4102444800L; // 遵循消息时钟的秒范围，避免异常长整型导致日期换算失败。
+            boolean dated = row.newDay(); // 日期有效性及归属由时间线判定，不转移到后一行或套用时钟的窄范围。
             day.setText(dated ? DAY.format(Instant.ofEpochSecond(seconds).atZone(zone)) : null); // 跨天时使用分组所用时区显示真实日期。
             badge.setColor(dark ? 0xFF365067 : 0xFF678697); // 主题切换后同步更新复用日期背景。
             day.setVisibility(dated ? VISIBLE : GONE); // 普通行完全收起旧日期。
         }
+    }
+
+    private static boolean hasMessageText(String text) { // 只检查有无可显示文本，不裁剪真实正文或参与发送判断。
+        if (text == null) return false; // 缺失正文不作为普通消息内容绘制。
+        for (int i = 0; i < text.length(); i++) { // 顺序检查字符，首个非空白即可判定。
+            char ch = text.charAt(i); // 读当前字符，不改动消息中的空格或换行。
+            if (!Character.isWhitespace(ch) && !Character.isSpaceChar(ch)) return true; // 普通、全角及不换行空格均不能单独构成正文。
+        }
+        return false; // 空串或全空白只使用本页的无文本说明。
     }
 }

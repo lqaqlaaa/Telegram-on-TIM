@@ -61,7 +61,7 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
             source.read(rows -> queue.post(() -> { // 数据可以从任意线程回来，状态变更只在 UI 队列。
                 ChatController live = owner.get(); // 页面已经释放时可以直接丢弃这一批结果。
                 if (live != null) live.readFinished(token, rows); // 由当前控制器核对是否仍是本次历史。
-            }, 0L));
+            }, 0L)); // 不引入人为延时，仍把回执排到 UI 队列再处理。
         } catch (RuntimeException | LinkageError error) { // 只使用固定错误提示，不传递宿主异常中的会话内容。
             readFinished(token, null); // 没有成功回执则保留当前快照并等待明确重试。
         }
@@ -100,7 +100,7 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
             source.send(text, result -> queue.post(() -> { // 回执入队后再决定是否能清草稿。
                 ChatController live = owner.get(); // 已关闭会话收到的结果只由实际数据服务留存。
                 if (live != null) live.sendFinished(token, result); // 旧轮次绝不清除当前草稿。
-            }, 0L));
+            }, 0L)); // 回执只排队一次，零延时不是同步切回页面。
         } catch (RuntimeException | LinkageError error) { // 抛错不能证明外部操作未生效。
             sendFinished(token, Delivery.UNKNOWN); // 留下不确定提示而非嘱咐立刻重发。
         }
