@@ -179,8 +179,12 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
         avatar = next == row || next == bubble ? null : next; // 不能把行根或气泡当作头像。
     }
 
+    private boolean currentSource() { // 可见原生来源仍由宿主加载，只在借用前核实消息归属和外框身份。
+        return ChatRows.live(row, bubble) && !closed && layer != null && avatar != null && SenderHeader.avatar(row) == avatar; // 换项、换父或装饰被替换时拒绝用旧外框代表整组。
+    }
+
     private boolean hasPhoto() { // 跨行转交、退场保留和实际绘制都要求真实图片已经就绪。
-        return hasFrame() && loaded; // 不能因空头像框有尺寸就绘制或隐藏别行头像。
+        return hasFrame() && loaded && currentSource(); // 框有尺寸且有图仍不够，转交、重绘和触摸均须归属当前行。
     }
 
     private boolean hasFrame() { // 原生行内移动只需要已挂窗且尺寸有效的外框，可先于异步图片到达。
@@ -320,7 +324,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
         }
 
         boolean owned() { // 原生后装的代理优先。
-            return Build.VERSION.SDK_INT >= 29 && relay == this && row.getTouchDelegate() == this && layer != null && source.layer == layer && source.avatar == target && item.getParent() == layer.list && inside(row, item) && row.isShown() && row.isEnabled(); // 两端均要保持原列表及关联。
+            return Build.VERSION.SDK_INT >= 29 && relay == this && row.getTouchDelegate() == this && layer != null && source.layer == layer && source.avatar == target && item.getParent() == layer.list && inside(row, item) && row.isShown() && row.isEnabled() && ChatRows.live(row, bubble); // 承接热区的行也须保持本轮绑定，换项即取消旧手势。
         }
 
         void cancel() { // 只结束当前代理确实发起的手势。
@@ -720,6 +724,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 for (int i = 0; i < used; i++) { // 所有安装完成后再统一回读，避免后装分段替换先装分段。
                     Segment part = segments.get(i); // 成功条件包括当前行和原生来源两端。
                     AvatarRail dest = part.dest; // 用行实例而非消息数据校验绑定。
+                    if (!ChatRows.live(dest.row, dest.bubble)) return false; // 试装中途接收行换绑时整次回滚，不把触摸借给新消息。
                     if (dest.closed || dest.layer != this || dest.item.getParent() != list || !inside(dest.row, dest.item) || !dest.row.isShown() || !dest.row.isEnabled() || dest.relay != part.before || dest.row.getTouchDelegate() != part.next || part.next.target != source.avatar) return false; // 缺少一段也不能发布。
                 }
                 verified = true; // 到此才允许统一提交，不再需要回滚。
@@ -829,6 +834,10 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 b.refresh(); // 允许宿主挂接后才创建的头像进入候选。
                 b.ready = false; // 每帧重新确认真实外框和图片。
                 if (!b.hasFrame()) continue; // 隐藏、占位和已换父的头像都不能参与移动。
+                if (b.loaded && !b.currentSource()) { // 选代表前排除已失去归属的旧图，避免挡住可信尾部来源或让其他行错误避让。
+                    unsettled = true; // 仅沿用本轮有限布局补查，不反复请求新加载。
+                    continue; // 帧尾回收旧代理和位移，空框的原行预排仍走原路径。
+                }
                 if (!b.measure()) { // 焦点、按压、动画或原有代理使分支不能安全迁移。
                     unsettled = true; // 进场动画或宿主回写可能只持续数帧，有限复核后仍尊重宿主。
                     separate = true; // 只在当前组保留各自入口，其他组照常随动。

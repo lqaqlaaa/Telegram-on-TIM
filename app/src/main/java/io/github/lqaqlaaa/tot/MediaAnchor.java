@@ -7,7 +7,7 @@ import android.widget.RelativeLayout; // 多图和动画表情使用宿主动态
 import android.widget.TextView; // 只核对多图、角标与单表情的控件类型，不读取文字。
 import java.lang.reflect.Method; // 仅调用已核实的无参槽位访问器，避免触发懒创建。
 
-final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由行装饰负责。
+final class MediaAnchor { // 定位已核验的媒体并判断昵称资格，装饰的安装和撤销仍由行绑定负责。
     private static final String BASE = "com.tencent.mobileqq.aio.msglist.holder.component."; // 限定 TIM 4.1.0 的行组件命名空间。
     private static final String ALBUM = BASE + "multipci.AIOMultiPicContentComponent"; // 宿主包名确为 multipci，不是单图组件。
     private static final String FACE = BASE + "sysface.AIOSingleSysFaceContentComponent"; // 单个系统表情有独立组件，无须检查正文或文字跨度。
@@ -28,6 +28,11 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
 
     static boolean standaloneFace(String type) { // 独立表情用宿主组件分类，不靠文字长度、图片尺寸或文件名猜测。
         return FACE.equals(type) || STICKER.equals(type) || CHAIN.equals(type); // 行内表情仍是普通正文，相册与引用也不落入此分支。
+    }
+
+    static boolean allowHeader(boolean groupHead, boolean geometry, boolean media, boolean video, int targetId) { // 只对已核实的内容目标判断是否沿用群组首昵称。
+        if (!groupHead || geometry) return false; // 非组首、独立表情和只提供头像边界的占位行均不新增标题。
+        return !media || video || targetId == ALBUM_PANEL; // 正文、文件和引用沿用旧规则；媒体仅放行已核验视频与多图面板，单图可能承载自定义表情。
     }
 
     static View find(View row, Object component) { // 仅在常规文字或既有媒体路径没有目标时查询。

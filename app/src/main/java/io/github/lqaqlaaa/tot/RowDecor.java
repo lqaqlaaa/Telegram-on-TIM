@@ -71,7 +71,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
             boolean reply = !geometry && !file && text == null && MediaStyle.replyTarget(target); // 只有真实的引用外框才能获得回复排版。
             boolean media = !geometry && !file && text == null && !reply; // 排除文件、普通文字和只参与头像计算的卡片。
             try { // 样式失败不应再次截断头像的邻接关系。
-                if (file) decor.skin = FileStyle.apply(target, outgoing, night, position); // 保留原生文件交互，只改外层展示。
+                if (file) decor.skin = FileStyle.apply(target, outgoing, night, position); // 文件卡换底并重排已核验的图标、文字和进度或操作槽，保留宿主交互。
                 if (reply) decor.skin = MediaStyle.reply(target, outgoing, night, position); // 引用专用样式负责正文起始对齐。
                 if (media) { // 对经核实的独立媒体先定尺寸再建轮廓和时间。
                     decor.size = MediaSize.apply(target); // 不把相册、视频或文件图标统一放大。
@@ -80,7 +80,10 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
             } catch (RuntimeException | LinkageError failure) { // 即使某类皮肤不支持也应保留别的行能力。
                 report(8, "消息外观", failure); // 不输出宿主内容。
             }
-            if (!outgoing) decor.sender(position, groupHead && !geometry && !media, fresh, night, media, true); // 纯媒体不再造标题栏，兼容以普通图片模板发送的自定义表情；文件、引用和行内表情保持头部规则。
+            if (!outgoing) { // 仅接收侧处理昵称和头像，发送侧仍不进入此分支。
+                boolean header = MediaAnchor.allowHeader(groupHead, geometry, media, media && MediaStyle.videoTarget(target), media ? target.getId() : View.NO_ID); // 已定位的媒体按视频类型或相册面板编号放行，非媒体不查控件编号。
+                decor.sender(position, header, fresh, night, media, true); // 禁止新增标题时仍登记头像，视频和相册沿用原媒体标题布局。
+            }
             if (!geometry && time > 0L && Appearance.current().clock != 4) { // 时间关闭或没有有效时刻时不占用排版空间。
                 try { // 时间排版不能让头像或群昵称随之失效。
                     float density = target.getResources().getDisplayMetrics().density; // 按实际窗口密度计算避让。

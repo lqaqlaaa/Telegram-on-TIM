@@ -39,4 +39,27 @@ public class InitialRowTest { // 只验证纯规则，不把结果表述为真�
         assertFalse(MediaAnchor.standaloneFace(base + "reply.AIOReplyComponent")); // 引用标题不被误删。
         assertFalse(MediaAnchor.standaloneFace(null)); // 未就绪不能推断为独立贴纸。
     }
+
+    @Test // 媒体分流必须以实际锚点为准，单图和多图内部图片共用编号。
+    public void onlyConfirmedVideoAndAlbumGetMediaHeaders() { // 只验证生产使用的纯规则，不把测试输入当作真实控件。
+        int videoId = 0x7f0952ba; // 视频编号本身不足以替代 MediaStyle 对实际类型的校验。
+        assertTrue(MediaAnchor.allowHeader(true, false, true, true, videoId)); // 核实为视频主体的接收组首恢复昵称。
+        assertFalse(MediaAnchor.allowHeader(true, false, true, false, videoId)); // 同编号但视频类型不符时不可放行。
+        assertTrue(MediaAnchor.allowHeader(true, false, true, false, MediaAnchor.ALBUM_PANEL)); // 相册只允许通过多图面板承载昵称。
+        assertFalse(MediaAnchor.allowHeader(true, false, true, false, MediaAnchor.ALBUM_PHOTO)); // 单图可能是自定义表情，多图内部图片也不是标题锚点。
+        assertFalse(MediaAnchor.allowHeader(true, false, true, false, MediaAnchor.ALBUM_COUNT)); // 角标不代替多图面板。
+        assertFalse(MediaAnchor.allowHeader(true, false, true, false, MediaAnchor.FACE_TEXT)); // 单独系统表情绘制面不新增标题。
+        assertFalse(MediaAnchor.allowHeader(true, false, true, false, MediaAnchor.STICKER_IMAGE)); // 普通动画和接龙表情的主图均不新增标题。
+        assertFalse(MediaAnchor.allowHeader(true, false, true, false, -1)); // 未命名的表情外框或未知媒体保持原样。
+    }
+
+    @Test // 媒体例外不绕过原有的组首及几何占位保护。
+    public void groupAndGeometryGatesStillApply() { // 文件、引用及含行内表情的正文继续按非媒体分支处理。
+        assertTrue(MediaAnchor.allowHeader(true, false, false, false, -1)); // 正常非媒体组首保留昵称。
+        assertFalse(MediaAnchor.allowHeader(false, false, false, false, -1)); // 普通非组首不能创建第二条标题。
+        assertFalse(MediaAnchor.allowHeader(true, true, false, false, -1)); // 只提供头像几何的行不能新增昵称。
+        assertFalse(MediaAnchor.allowHeader(false, false, true, true, -1)); // 视频也必须属于群组首。
+        assertFalse(MediaAnchor.allowHeader(false, false, true, false, MediaAnchor.ALBUM_PANEL)); // 相册组中和组尾不得增加标题。
+        assertFalse(MediaAnchor.allowHeader(true, true, true, false, MediaAnchor.ALBUM_PANEL)); // 即便占位误带相册编号也不能绕过几何保护。
+    }
 }
