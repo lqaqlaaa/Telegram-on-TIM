@@ -45,7 +45,24 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
         shell: bash # 使用明确的 Bash 管道失败语义，保留 Gradle 的失败状态。
         run: | # 仅本次运行器暂存构建输出，不加入上传产物。
           set -o pipefail # 即使日志复制成功也不能掩盖 Gradle 的非零退出码。
-          gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintRelease :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/tot-gradle.log" # 原任务与参数不变，同时为失败诊断保留输出。
+          trace="$RUNNER_TEMP/tot-gradle.log" # 为每次实际尝试保存最近一份可诊断记录。
+          build_android() { # 初次和重试均运行完全相同的四项任务。
+            gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintRelease :app:assembleRelease 2>&1 | tee "$trace" # 继续在作业日志保留每一次输出，并把最近一次输出交给注解步骤。
+          }
+          if build_android; then # 正常成功无需额外发起构建或下载依赖。
+            exit 0 # 后续的测试报告和签名检查仍须实际执行。
+          else # 保存初次 Gradle 的真实退出状态。
+            build_status=$? # 若不满足重试条件，按原状态结束。
+          fi
+          if compgen -G 'app/build/test-results/testDebugUnitTest/TEST-*.xml' >/dev/null || grep -Eq 'Compilation failed|There were failing tests|Lint found (fatal )?errors' "$trace"; then # 已有测试报告或源码故障时，不用重试掩盖失败。
+            exit "$build_status" # 保留首轮的报告和退出状态。
+          fi
+          if ! grep -Fq 'HttpErrorStatusCodeException' "$trace" || ! grep -Eq 'Received status code (408|429|500|502|503|504)([^0-9]|$)' "$trace"; then # 只承认明确的临时 HTTP 响应，不重试 401、403、404 或未知错误。
+            exit "$build_status" # 其他失败直接交给诊断步骤。
+          fi
+          printf '%s\n' '::notice::Gradle 遇到临时 HTTP 错误，15 秒后按原任务重试一次。' # 在公开注解中说明为何出现第二次尝试。
+          sleep 15 # 给暂时限流或服务器故障留恢复时间。
+          build_android # 仅重试一次；再次失败将按真实状态阻止校验与上传。
 
       - name: 标注失败任务、Java 编译和 Lint 位置 # 仅在构建失败时读取现有报告，不改变 Gradle 结论。
         if: ${{ failure() && steps.build.outcome == 'failure' }} # 测试或编译先失败时可能没有报告。
@@ -69,6 +86,9 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
               causes = re.findall(r"Caused by: (?:[A-Za-z0-9_$]+\.)*([A-Za-z0-9_$]+(?:Exception|Error)):", text)  # 非编译失败只抽取末端异常类名。
               if causes:  # 无异常堆栈时不推测原因。
                   print("::notice::Gradle 末端异常 " + causes[-1])  # 不输出可能包含个人路径的异常详情。
+              responses = re.findall(r"Received status code ([45][0-9]{2})\b", text)  # 只收录 Gradle 报出的 HTTP 状态码，不使用请求地址。
+              for status in sorted(set(responses))[:5]:  # 去重限量，避免同一网络故障生成大量公开注解。
+                  print(f"::notice::Gradle HTTP 状态码 {status}")  # 仅公开数字，帮助区分暂时故障、无权访问和不存在。
           report = Path("app/build/reports/lint-results-release.xml")  # 对应本次 lintRelease 生成的默认报告。
           if not report.is_file():  # 不能把无报告解读为检查通过。
               print("::notice::未生成发布 Lint XML，请检查 Gradle 失败步骤。")  # 不改变之前的失败状态。
