@@ -16,7 +16,11 @@ import static org.junit.Assert.assertNotSame; // 确认相等样本确实是不�
 import static org.junit.Assert.assertSame; // 按枚举实例逐项核对断组结果。
 
 public class TextRunEdgesTest { // 用独立列出的期望位置验证断组，不调用生产代码推导预期。
-    private final TextRunEdges edges = new TextRunEdges(); // 每个测试实例持有自己的记录器，同一用例内连续复用。
+    private static class Message {} // 模拟 TIM 消息基类，普通 Object 仍代表无法识别的占位。
+    private static final class Text extends Message {} // 文字组件只为这一类行登记断点。
+    private static final class Picture extends Message {} // 图片是原生消息但不是文字。
+    private static final class Face extends Message {} // 独立表情与图片是不同的原生消息子类。
+    private final TextRunEdges edges = new TextRunEdges(Message.class); // 新旧场景共用与适配器相同的消息类型判定入口。
 
     @Test // 在文字间插入非文字，分别检查断点两侧和被夹住的单条。
     public void mixedRowsCutOnlyExistingConnections() { // 窗口端点缺少邻居时不能把未知的一侧也切断。
@@ -93,6 +97,49 @@ public class TextRunEdgesTest { // 用独立列出的期望位置验证断组，
         check(row, HEAD, HEAD, SINGLE); // 空引用既不抛异常也不删除已有断点。
         edges.observe(Arrays.asList(row, new Object()), null); // 空类型即使传入相反邻接关系也不能改写状态。
         check(row, HEAD, HEAD, SINGLE); // 忽略空类型后仍然只截断上接。
+    }
+
+    @Test // 同一原生组里的文字接图片、独立表情或其他消息，均不能提前画尾巴。
+    public void nativeContinuationKeepsRoundBottomAcrossMessageTypes() { // 既检查接缝方向，也核对绘制器选择的无尾分支。
+        Text row = new Text(); // 复用同一文字行，避免依赖每次重新创建的身份。
+        for (Message next : new Message[]{new Picture(), new Face(), new Message()}) { // 不依赖具体媒体子类白名单。
+            edges.observe(Arrays.asList(new Text(), row, next), Text.class); // 提供真实的文字上邻居和非文字消息下邻居。
+            unchanged(row); // 原生首、中、末、单条和未知位置都须维持各自的连接限制。
+            for (BubblePosition original : new BubblePosition[]{HEAD, MID}) { // 只有 TIM 已下接的位置可跨类型无尾。
+                BubblePosition shape = edges.resolve(row, original); // 读取实际交给布局和绘制器的组位。
+                assertEquals(true, shape.joinBottom()); // 组内保留底部圆角接缝。
+                assertEquals(false, shape.hasTail()); // 文字不得因后项是媒体而提前画尾。
+            }
+        }
+    }
+
+    @Test // 下项即使是原生消息也不能跨换人、时间间隔或真实组尾补连。
+    public void nativeEndAndUnknownStyleKeepTailBeforeMedia() { // 同一对象在不同原生组位重绑时不能复用旧的无尾结果。
+        Text row = new Text(); // 在原生组位变化期间保持行身份不变。
+        edges.observe(Arrays.asList(row, new Picture()), Text.class); // 仅已知下项是图片，不能据此断言发送者相同。
+        assertSame(HEAD, edges.resolve(row, HEAD)); // 先确认同组时确实保留下接。
+        for (BubblePosition original : new BubblePosition[]{SINGLE, TAIL, null}) { // 独立消息、真实末条和未知组位都不允许下接。
+            BubblePosition shape = edges.resolve(row, original); // 每次以本次 TIM 样式为准。
+            assertSame(original == null ? SINGLE : original, shape); // 末条保留上接，未知位置安全回退独立条。
+            assertEquals(false, shape.joinBottom()); // 不能把相邻的另一组强行接上。
+            assertEquals(true, shape.hasTail()); // 组尾和单条仍有尾巴。
+        }
+    }
+
+    @Test // 前一项的非文字边界与后一项的原生下接相互独立。
+    public void mixedNeighborsReplaceOnlyConfirmedCuts() { // 连续修改后项，检查旧槽位和旧媒体不会污染重绑。
+        Text row = new Text(); // 所有窗口都包含同一实例。
+        edges.observe(Arrays.asList(new Picture(), row, null), Text.class); // 上方图片和下方显式空槽仍各自形成断点。
+        check(row, SINGLE, SINGLE, SINGLE); // 明确空槽不能冒充后续消息。
+        edges.observe(Arrays.asList(new Picture(), row, new Face()), Text.class); // 下方换成表情，上方仍不是文字。
+        check(row, HEAD, HEAD, SINGLE); // 仅清除下断点，中条失去上接但不长尾。
+        edges.observe(Arrays.asList(row, new Object()), Text.class); // 未知非消息对象不能享受原生消息待遇。
+        check(row, SINGLE, TAIL, TAIL); // 恢复下断点，撤销已离开窗口的上断点。
+        edges.observe(Arrays.asList(row, new Picture()), Text.class); // 再次出现原生图片，不能沿用旧占位标记。
+        unchanged(row); // 验证所有原生位置均恢复。
+        TextRunEdges strict = new TextRunEdges(); // 模拟没有宿主行基类的旧调用方。
+        strict.observe(Arrays.asList(row, new Picture()), Text.class); // 仅凭非文字对象不能证明是消息。
+        assertSame(TAIL, strict.resolve(row, MID)); // 无类型证据仍按原规则切断下接。
     }
 
     private void unchanged(Object row) { // 为没有有效断点的行提供完整的原样映射。

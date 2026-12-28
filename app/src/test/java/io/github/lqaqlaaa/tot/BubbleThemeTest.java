@@ -10,17 +10,17 @@ public class BubbleThemeTest { // 仅用 JVM 验证主题，不加载 Android �
 
     @Test // 将日夜与收发的四种组合列为配色回归用例。
     public void colorsMatchDirectionAndMode() { // 逐个比较完整 ARGB，连同不透明度一起检查。
-        assertEquals(0xFFE1FFC7, BubbleTheme.color(true, false)); // 日间发送应为浅绿，配黑字。
+        assertEquals(0xFFEFFFDE, BubbleTheme.color(true, false)); // 日间发送应为浅绿，配黑字。
         assertEquals(0xFFFFFFFF, BubbleTheme.color(false, false)); // 日间接收应为纯白，配黑字。
-        assertEquals(0xFF2B5278, BubbleTheme.color(true, true)); // 夜间发送应为深蓝。
-        assertEquals(0xFF182533, BubbleTheme.color(false, true)); // 夜间接收应为暗蓝灰。
+        assertEquals(0xFF3E618A, BubbleTheme.color(true, true)); // 夜间发送应为深蓝。
+        assertEquals(0xFF232E3B, BubbleTheme.color(false, true)); // 夜间接收应为暗蓝灰。
     }
 
     @Test // 用交错调用检查上次输入是否污染后续结果。
     public void callsDoNotRetainPreviousInputs() { // 在同一测试中切换方向、模式和密度再切回。
         int firstColor = BubbleTheme.color(false, false); // 保存日间接收底色作为返回原场景时的基准。
         float firstRadius = BubbleTheme.radiusPx(1f); // 保存标准密度下的半径作为复查基准。
-        assertEquals(0xFF2B5278, BubbleTheme.color(true, true)); // 切到夜间发送时必须使用新底色。
+        assertEquals(0xFF3E618A, BubbleTheme.color(true, true)); // 切到夜间发送时必须使用新底色。
         assertEquals(36f, BubbleTheme.radiusPx(3f), 0f); // 切到三倍密度时，12 dp 应重算为 36 px。
         assertEquals(firstColor, BubbleTheme.color(false, false)); // 返回日间接收时不应沿用夜间发送色。
         assertEquals(firstRadius, BubbleTheme.radiusPx(1f), 0f); // 恢复标准密度后不得保留三倍半径。
@@ -60,14 +60,14 @@ public class BubbleThemeTest { // 仅用 JVM 验证主题，不加载 Android �
     @Test // 验证亮色阈值本身、右邻值及最大有效亮度。
     public void lightSurfacesUseDayColorsOnlyByDay() { // 亮色原底只允许日间两侧换色。
         for (float y : new float[]{0.70f, Math.nextUp(0.70f), 1f}) { // 用相邻浮点值区分包含阈值与严格大于。
-            assertSurfaces(ORIGINAL, y, 0xFFFFFFFF, 0xFFE1FFC7, ORIGINAL, ORIGINAL); // 日收白、日发浅绿，夜间均保留原色。
+            assertSurfaces(ORIGINAL, y, 0xFFFFFFFF, 0xFFEFFFDE, ORIGINAL, ORIGINAL); // 日收白、日发浅绿，夜间均保留原色。
         }
     }
 
     @Test // 验证最低亮度、暗色阈值的左邻值及阈值本身。
     public void darkSurfacesPreserveDayIncomingAndSupportWhiteText() { // 暗底日间仅发送改深绿，夜间按方向换色。
         for (float y : new float[]{0f, Math.nextDown(0.40f), 0.40f}) { // 确保零和暗色上界都属于可换色范围。
-            assertSurfaces(ORIGINAL, y, ORIGINAL, 0xFF23734B, 0xFF182533, 0xFF2B5278); // 顺序为日收、日发、夜收、夜发。
+            assertSurfaces(ORIGINAL, y, ORIGINAL, 0xFF23734B, 0xFF232E3B, 0xFF3E618A); // 顺序为日收、日发、夜收、夜发。
         }
     }
 

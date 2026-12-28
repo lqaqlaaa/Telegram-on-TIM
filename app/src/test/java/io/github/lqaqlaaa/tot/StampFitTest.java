@@ -156,4 +156,49 @@ public class StampFitTest { // 所有输入均为人工构造的像素，不需�
         assertEquals(-1, fit.replyBottom(100, 6, 95)); // 内容已经越过原有内距时不能挤占正文。
         assertEquals(-1, fit.replyBottom(0x00FFFFFF, 0, 0x00FFFFFF)); // 接近测量极限时不得计算出更高的容器。
     }
+
+    @Test // 不能以勉强塞下小字代替可用图内空间，整张表情保留给原生绘制。
+    public void smallOrObstructedMediaNeedsSeparateSpace() { // 四十乘十八的圆底需要净宽六十、净高五十四。
+        StampFit media = StampFit.of(6, 6, 6, 40, 18, 0, 0); // 下方判定复用完整字形和底板的尺寸。
+        assertTrue(media.mediaCorner(72, 66, 6, 6, false)); // 正好达到两条可读性门槛。
+        assertFalse(media.mediaCorner(71, 66, 6, 6, false)); // 区别于只校验圆底能否放下的旧分支。
+        assertFalse(media.mediaCorner(72, 65, 6, 6, false)); // 矮图也改走下方，不缩字压住主体。
+        assertFalse(media.mediaCorner(200, 87, 6, 28, false)); // 还需避开视频底部控制带。
+        assertTrue(media.mediaCorner(200, 88, 6, 28, false)); // 控制带完整保留时允许按角落继续核验按钮。
+        assertFalse(media.mediaCorner(200, 200, 6, 6, true)); // 单表情和动画主体不叠字。
+        assertFalse(media.mediaCorner(200, 200, Integer.MAX_VALUE, 6, false)); // 极端预留不得回绕为可用空间。
+    }
+
+    @Test // 下方使用消息行的可用宽度，窄图本身不随时间增宽。
+    public void floatingLabelUsesDirectionAndStaysInRow() { // 普通字框宽三十，行两侧各留八。
+        assertEquals(36, fit.floatingLeft(120, 8, 8, 36, 54, false)); // 窄接收图右伸，不进入左侧头像列。
+        assertEquals(24, fit.floatingLeft(120, 8, 8, 36, 54, true)); // 窄发送图仍靠物理右端。
+        assertEquals(82, fit.floatingLeft(120, 8, 8, 30, 118, false)); // 原右边超出行内距时向左收回。
+        assertEquals(8, fit.floatingLeft(46, 8, 8, 9, 18, true)); // 行宽只够完整一框时也不能裁掉左侧。
+        assertEquals(-1, fit.floatingLeft(45, 8, 8, 9, 18, false)); // 还差一像素时直接放弃。
+        assertEquals(-1, fit.floatingLeft(120, 8, 8, 0, 8, false)); // 不能借用与锚点完全错开的净空。
+        assertEquals(-1, fit.floatingLeft(120, Integer.MAX_VALUE, 8, 9, 18, false)); // 无效原内距不能溢出成可用宽度。
+    }
+
+    @Test // 原行不足时只补实际差额，不能每帧再加一行。
+    public void floatingBandIsBoundedAndIdempotent() { // 高十四加上下各二，共需十八像素。
+        assertEquals(16, fit.floatingBottom(100, 4, 94, 2, 12)); // 已有六，补十二，原下内距四变十六。
+        assertEquals(16, fit.floatingBottom(112, 16, 94, 2, 12)); // 完整重测后绝对下内距不再改变。
+        assertEquals(4, fit.floatingBottom(114, 4, 94, 2, 0)); // 空间已足，即使不允许扩高也能绘制。
+        assertEquals(-1, fit.floatingBottom(100, 4, 94, 2, 11)); // 不能突破单次增量上限。
+        assertEquals(-1, fit.floatingBottom(100, 7, 94, 2, 32)); // 内容侵入原下内距时拒绝继续加高。
+        assertEquals(-1, fit.floatingBottom(0x00FFFFFF, 0, 0x00FFFFFF, 2, 32)); // 不突破可测量高度。
+        assertEquals(-1, fit.floatingBottom(100, 4, 94, Integer.MAX_VALUE, 32)); // 间隙相加不会回绕为负缺额。
+        assertEquals(-1, fit.floatingBottom(100, 4, 0, 2, 32)); // 未定位到真实锚点时不得扩高。
+    }
+
+    @Test // 二次测量必须独立核验行高与媒体尺寸。
+    public void partialGrowthAndMediaShrinkAreRejected() { // 上一用例的行要求完整增长十二像素。
+        assertTrue(StampFit.keptExtent(100, 112, 12)); // 正好达到原行高和申请增量。
+        assertFalse(StampFit.keptExtent(100, 111, 12)); // 仅部分接受需要回退。
+        assertFalse(StampFit.keptExtent(100, 100, 12)); // 固定高度父容器不能挤占原有画面。
+        assertTrue(StampFit.keptExtent(34, 34, 0)); // 媒体本身不承担时间带增量。
+        assertFalse(StampFit.keptExtent(34, 33, 0)); // 不能靠缩小图片或表情让出空间。
+        assertFalse(StampFit.keptExtent(1, 100, Integer.MAX_VALUE)); // 极值相加时仍须拒绝。
+    }
 }

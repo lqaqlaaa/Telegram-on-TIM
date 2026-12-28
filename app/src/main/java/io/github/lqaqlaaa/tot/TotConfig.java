@@ -1,8 +1,7 @@
 package io.github.lqaqlaaa.tot; // 将设置页与宿主入口的纯数据约定放在同一包。
 
 final class TotConfig { // 集中控制最小作用范围，避免对其他客户端或版本误用绘制接口。
-    static final String MODULE = "io.github.lqaqlaaa.tot"; // 指向独立的 TOT 偏好所有者。
-    static final String PREFS = "tot_appearance"; // 单独存放可共享的非敏感外观选项。
+    static final String PREFS = "io.github.lqaqlaaa.tot.appearance"; // 只在 TIM 沙箱内使用模块全名，避开宿主已有偏好。
     static final String ENABLED = "classic_bubbles"; // 开关缺省值为关闭，防止首次加载改变界面。
     private static final String TIM = "com.tencent.tim"; // 只支持 TIM，不匹配手机 QQ。
 

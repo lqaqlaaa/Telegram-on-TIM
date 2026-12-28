@@ -48,7 +48,7 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
         float density = res.getDisplayMetrics().density; // 让圆角、分组外间距和正文使用同一屏幕密度。
         BubbleLayout layout = BubbleLayout.of(outgoing, position, density); // 一次计算绝对留白，不对旧内缩继续加减。
         float radius = BubbleTheme.radiusPx(density); // 尺寸规则与设置页预览共用一份实现。
-        if (layout == null || radius <= 0f) { // 不因系统与 TIM 的日夜开关不同而跳过。
+        if (layout == null) { // 有效布局允许设置 0 dp 直角，非法密度由布局计算拦截。
             skip("气泡尺寸无效"); // 密度异常时保留宿主图层。
             return null; // 交回宿主背景。
         }
@@ -71,7 +71,7 @@ final class BubbleAdapter extends XC_MethodHook { // 收发两侧各有一个独
         }
         int source = colors.getDefaultColor(); // 仅查看背景色，不查找正文视图或读取文字。
         boolean night = HostPalette.night(context); // 先采样 TIM 当前开关，不能让接收底的叠色提前跳过查询。
-        int fill = HostPalette.standardFill(outgoing, night, source); // 只在已验证的单层纯色矩形上启用夜间接收特例。
+        int fill = HostPalette.fallback(outgoing, night, source); // 工厂尚不知道原生文字能否同步调整；正文绑定后再用用户色。
         if (Color.alpha(fill) != 255 || base.getAlpha() != 255 || base.getColorFilter() != null || original.getColorFilter() != null) { // 填充色透明度不等同于图层动画或滤镜。
             skip("透明占位、动态透明度、滤镜或受保护皮肤"); // 与找不到主题入口分开报告。
             return null; // 不覆盖动态效果和完全透明的占位图。

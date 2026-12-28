@@ -74,8 +74,10 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         try { // 将轮廓接口不兼容的影响限制在当前目标。
             boolean video = videoTarget(target); // 复核写入时的媒体类型，区分两类首次诊断。
             if (!video && !photoTarget(target)) return NONE; // 不给误传的引用或整行容器设置裁剪。
-            float radius = BubbleTheme.radiusPx(target.getResources().getDisplayMetrics().density); // 与文字气泡共用常规圆角尺寸。
-            if (!(radius > 0f)) return NONE; // 无有效密度时不替换原有轮廓。
+            float density = target.getResources().getDisplayMetrics().density; // 把窗口密度异常与用户选择的零圆角分开。
+            if (!Float.isFinite(density) || density <= 0f) return NONE; // 密度无效时不接管宿主裁剪。
+            float radius = BubbleTheme.radiusPx(density); // 正常密度下沿用与文字相同的配置。
+            if (radius == 0f && Appearance.current().radius != 0) return NONE; // 计算溢出时保留原轮廓，明确选择直角的设置除外。
             Corners corners = new Corners(target, outgoing, position, radius); // 在写入前保存原提供者和裁剪开关。
             undo = corners; // 先准备恢复路径，防止第二个设置失败后留下半套状态。
             target.setOutlineProvider(corners); // 仅改变这一层的绘制轮廓，保持布局和触摸事件不变。
@@ -107,7 +109,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             this.radius = radius; // 记录已校验的圆角尺寸。
             this.outgoing = outgoing; // 将发送侧映射到靠右的接缝。
             this.position = position; // 保留本行组内位置以计算两个独立的近侧角。
-            if (Build.VERSION.SDK_INT >= 33 && position != BubblePosition.SINGLE) { // API 33 起任意路径才可用作裁剪，单条直接用圆角矩形。
+            if (Build.VERSION.SDK_INT >= 33 && radius > 0f && position != BubblePosition.SINGLE) { // API 33 起任意路径才可用作裁剪，单条直接用圆角矩形。
                 radii = new float[8]; // 顺时针为左上、右上、右下、左下各留横纵两个值。
                 path = new Path(); // 给本提供者独享可变几何数据。
             } else { // API 26 至 32 即使能设置路径也不能保证沿其裁剪。
@@ -122,6 +124,10 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             if (w <= 0 || h <= 0) { // 尚未完成布局时不能复用上一帧的形状。
                 outline.setEmpty(); // 清除旧边界，等待系统随尺寸变化重算。
                 return; // 不给空矩形构造路径。
+            }
+            if (radius == 0f) { // 用户选择直角时覆盖宿主外部轮廓，不改变图片自身像素或内部遮罩。
+                outline.setRect(0, 0, w, h); // 在全部支持版本使用实际宽高的矩形裁剪。
+                return; // 不再构造零半径圆角路径。
             }
             float r = Math.min(radius, Math.min(w, h) * .5f); // 窄小缩略图的圆角不得越过短边中点。
             float top = position.joinTop() ? r / 3f : r; // 仅上接时缩小收发侧顶角，与经典气泡一致。
@@ -160,7 +166,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         }
     }
 
-    static Runnable reply(View target, boolean outgoing, boolean night, BubblePosition position) { // 外层由绑定端确定为实际选择容器，不查找正文或发送者。
+    static Runnable reply(View target, boolean outgoing, boolean night, BubblePosition position) { // 保留原引用入口，正文只从内卡之后的同级控件定位。
         if (target == null || position == null || Looper.myLooper() != Looper.getMainLooper()) return NONE; // 非主线程及缺少分组信息时不修改宿主。
         Runnable undo = NONE; // 三层快照和竖标清理句柄就绪之后才开始写入。
         try { // 写入前再核对内卡归属，防止识别后发生重绑。
@@ -175,17 +181,19 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             int left = outgoing ? edge : Math.round(12f * density); // 接收侧在物理左边另留半个常规圆角给尾部。
             int right = outgoing ? Math.round(12f * density) : edge; // 发送侧仅镜像尾部留位，不镜像引用竖标。
             int vertical = Math.max(1, Math.round(5f * density)); // 外层顶部和内容层底部各留五个密度像素。
-            int source = outgoing && !night ? 0xFF176CA5 : BubbleTheme.color(outgoing, night); // 新底板以深蓝作为日间发送基色，为 TIM 白字选择深底。
-            int fill = HostPalette.fill(outgoing, night, source); // 跟随宿主日夜配色，不探测原生文字颜色。
+            int fill = HostPalette.fill(outgoing, night, BubbleTheme.color(outgoing, night)); // 使用当前主题的引用底色，正文对比度由独立恢复栈处理。
             Drawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position); // 按分组创建独立的经典外层气泡。
             LayerDrawable frame = new LayerDrawable(new Drawable[]{bubble}); // 用单层承载外侧间距，避免改变父布局参数。
             frame.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只内缩上下空隙，正文留白由外层控件承担。
             Skin outer = new Skin(target, replaceable(target) ? frame : null); // 着色或有状态的宿主外底原样保留，仍可独立收紧内距。
             Skin inner = new Skin(card, replaceable(card) ? panel(outgoing, night, density) : null); // 内卡原生涟漪不替换，也不再因此缺失竖标。
             Skin body = new Skin(content, null); // 内容层只调整内距，不替换其背景或内部视图。
-            Stripe stripe = new Stripe(card, outgoing, night, density); // 两个方向都使用同一条物理左边界，独立于底图和布局方向。
+            boolean dark = outer.installed == null ? outgoing || night : HostPalette.ink(fill) == 0xFFFFFFFF; // 可换底时以实际填色决定左标明暗，动态皮肤沿用原策略。
+            Stripe stripe = new Stripe(card, outgoing, dark, density); // 只调左标对比度，不改引用标题和缩略图。
+            ReplyLayout lines = new ReplyLayout(); // 每次绑定独立保存卡片下方正文的对齐与颜色。
             undo = () -> { // 只捕获弱持有控件的清理对象，按写入逆序逐层恢复。
                 stripe.run(); // 先解除尺寸监听并只移除本次竖标。
+                lines.run(); // 恢复各段正文、子项和父层，避免居中修正泄漏到复用行。
                 body.restore(); // 交还内容层原有四边留白和方向模式。
                 inner.restore(); // 还原宿主内卡外距、背景和内距。
                 outer.restore(); // 最后恢复选择容器，时间和昵称应已由绑定端撤销。
@@ -196,6 +204,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             inner.pad(card, 0, 0, 0, 0); // 清掉夹层重复空白，竖标净空只由下一层提供。
             inner.compact(card, right, Math.max(1, Math.round(3f * density))); // 保留靠尾一侧安全区，引用与下方回复只隔三个密度像素。
             body.pad(content, Math.round(8f * density), edge, edge, vertical); // 物理左边容纳三 dp 宽的竖标与间隙，保留宿主右上角图标专用留位。
+            lines.apply(target, card, outer.installed == null ? 0 : fill); // 仅在替换外底后调整正文字色，保留动态皮肤下的原生对比度。
             stripe.attach(card); // 最后安装非触摸图形，背景和子控件绘制都不会吞掉竖标。
             if (outer.installed == null || inner.installed == null) Notice.SKIN.log("引用保留宿主动态背景，已单独应用紧凑间距并挂接左标。"); // 说明保留皮肤时仍执行的操作。
             else Notice.REPLY.log("引用已应用紧凑气泡和内卡，左标等待实际绘制。"); // 登记成功不等于已经出现在屏幕上。
@@ -222,7 +231,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         return false; // 避免当前交互的触摸边界发生变化。
     }
 
-    private static boolean replaceable(View view) { // 只对已通过交互检查的视图判断能否替换背景。
+    static boolean replaceable(View view) { // 引用和文件先各自保护交互态，再共用静态背景核验。
         if (view.getBackgroundTintList() != null || view.getBackgroundTintMode() != null) return false; // 不清空着色规则，也不让新底图继承未知混合方式。
         Drawable background = view.getBackground(); // 只检查背景属性，不访问文字、图片或标签。
         return background == null || (!(background instanceof RippleDrawable) && !background.isStateful() && background.getColorFilter() == null && background.getAlpha() == 255); // 保留状态图、滤镜及正在淡入淡出的底板。
@@ -240,11 +249,11 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         private final int width; // 各次重排复用同一物理线宽。
         private final boolean outgoing; // 只用于分开报告收发两侧首次绘制，不改变横坐标。
 
-        Stripe(View card, boolean outgoing, boolean night, float density) { // 按当前主题和方向为本次绑定单独着色。
+        Stripe(View card, boolean outgoing, boolean dark, float density) { // 根据底板实际明暗决定本次标线配色。
             owner = new WeakReference<>(card); // 仅允许绑定的内卡更新和移除本次图形。
             this.outgoing = outgoing; // 记录本次色条使用的收发方向。
             width = Math.max(1, Math.round(3f * density)); // 竖标宽三 dp，低密度下也保留一个像素。
-            setColor(outgoing ? 0xFFA9F5D2 : night ? 0xFF81C8FF : 0xFF1D78AF); // 深绿或深蓝发送底用亮薄荷色，接收底按昼夜选蓝色。
+            setColor(outgoing ? (dark ? 0xFFA9F5D2 : 0xFF24734B) : (dark ? 0xFF81C8FF : 0xFF1D78AF)); // 浅发送底使用深绿，接收底使用与明暗匹配的蓝色。
             setCornerRadius(width * .5f); // 两端使用圆头，不裁剪宿主内容。
         }
 
@@ -288,7 +297,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         }
     }
 
-    private static final class Skin { // 各层独立恢复背景和内距，仅直属内卡另有外距快照。
+    static final class Skin { // 文件面板复用背景和内距快照，仅引用的直属内卡另有外距快照。
         private final WeakReference<View> owner; // 行回收后无需由清理函数继续保留控件。
         private final Drawable before; // 保存原背景本身，包括原有的交互状态图层。
         private final Drawable installed; // 空值表示保留原生背景，只接管本次明确写入的间距。

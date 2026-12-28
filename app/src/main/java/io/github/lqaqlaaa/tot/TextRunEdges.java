@@ -9,11 +9,17 @@ import java.util.Map; // 将每个行键映射到两位断点标记。
 
 final class TextRunEdges { // 只记录已观察到的非文字邻居，不推断发送人或消息内容。
     private static final int CUT_TOP = 1; // 第一位标记上方存在非文字行。
-    private static final int CUT_BOTTOM = 2; // 第二位标记下方存在非文字行。
+    private static final int CUT_BOTTOM = 2; // 仅在下方是空槽或未识别的非文字对象时切断下接。
+    private final Class<?> messageType; // 只保存宿主消息行基类，核对后项是否为消息，不读取发送者或内容。
     private final ReferenceQueue<Object> expired; // 仅接收本实例登记的失效弱键。
     private final Map<RowKey, Integer> cuts; // 值只含断点位，不反向持有行、列表或行类型。
 
-    TextRunEdges() { // 为每个观察器单独建立断点表和回收队列。
+    TextRunEdges() { // 未提供宿主行契约时保持原有的纯文字断组规则。
+        this(null); // 没有消息类型证据时不放行未知的非文字后项。
+    }
+
+    TextRunEdges(Class<?> messageType) { // 由文字绑定入口传入已核实的 TIM 消息行基类。
+        this.messageType = messageType; // 仅用于区分原生消息与占位对象，不据此新增连接。
         expired = new ReferenceQueue<>(); // 允许读写时非阻塞地清走失效条目。
         cuts = new HashMap<>(); // 初始没有观察证据，保留全部原始分组。
     }
@@ -38,8 +44,11 @@ final class TextRunEdges { // 只记录已观察到的非文字邻居，不推�
                     if (i > 0 && !textType.isInstance(batch[i - 1])) { // 上邻居必须真实存在，空元素也不属于文字类型。
                         mask |= CUT_TOP; // 只禁止当前行向上相接。
                     }
-                    if (i + 1 < batch.length && !textType.isInstance(batch[i + 1])) { // 不把列表末端缺失的下邻居当作非文字。
-                        mask |= CUT_BOTTOM; // 独立标记下断点，保留可能已有的上断点。
+                    if (i + 1 < batch.length) { // 窗口外没有后项证据时保留宿主原位。
+                        Object next = batch[i + 1]; // 只在本次观察中检查下一行的类型，不缓存邻居。
+                        if (!textType.isInstance(next) && (messageType == null || !messageType.isInstance(next))) { // 同组图片、表情等消息不截断文字；空槽和未知对象仍断开。
+                            mask |= CUT_BOTTOM; // 只裁掉不可信的下接，保留独立的上断点。
+                        }
                     }
                 }
                 if (mask != 0) { // 只为确有断点的文字行保留弱键。

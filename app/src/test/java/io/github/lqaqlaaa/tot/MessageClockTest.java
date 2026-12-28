@@ -73,4 +73,25 @@ public class MessageClockTest { // 所有预期值均独立给出，不用待测
         assertEquals("01:59", MessageClock.format(change - 1, newYork)); // 回拨前最后一毫秒仍处在夏令时。
         assertEquals("01:00", MessageClock.format(change, newYork)); // 回拨后应再次显示凌晨一点而非两点。
     }
+
+    @Test // 固定同一瞬间，逐个比对外观设置中四个格式与禁用档。
+    public void clockModesUseWholeLabelAndSkipDisabled() { // 凌晨三点测试十二小时制不补小时的前导零。
+        long millis = 1_704_078_299_999L; // 接近下一分钟的最后一毫秒，不能四舍五入。
+        assertEquals("03:04", MessageClock.format(millis, ZoneOffset.UTC, 0)); // 默认档与两参数入口一致。
+        assertEquals("03:04:59", MessageClock.format(millis, ZoneOffset.UTC, 1)); // 毫秒输入保留整秒。
+        assertEquals("3:04 AM", MessageClock.format(millis, ZoneOffset.UTC, 2)); // 短格式含空格和大写上午标记。
+        assertEquals("3:04:59 PM", MessageClock.format(millis, ZoneOffset.ofHours(12), 3)); // 先换时区再判断下午并输出秒。
+        assertNull(MessageClock.format(millis, ZoneOffset.UTC, 4)); // 关闭后无标签，不是空白字符串。
+    }
+
+    @Test // 午夜、正午及损坏的配置不能混淆显示模式或绕过原校验。
+    public void clockBoundariesAndFallbackRemainSafe() { // 使用整秒核对十二点和双零补齐。
+        long midnight = 1_704_067_200L; // 二〇二四年第一天的 UTC 零点。
+        assertEquals("12:00:00 AM", MessageClock.format(midnight, ZoneOffset.UTC, 3)); // 午夜按十二点而非零点显示。
+        assertEquals("12:00 PM", MessageClock.format(midnight + 43_200, ZoneOffset.UTC, 2)); // 半天后是正午。
+        assertEquals("00:00", MessageClock.format(midnight, ZoneOffset.UTC, -1)); // 负档位回退原时分。
+        assertEquals("00:00", MessageClock.format(midnight, ZoneOffset.UTC, Integer.MAX_VALUE)); // 过大档位不访问越界元素。
+        assertNull(MessageClock.format(midnight, null, 1)); // 带秒选项不能替代缺失时区。
+        assertNull(MessageClock.format(4_102_444_800L, ZoneOffset.UTC, 3)); // 末端排除规则也适用于十二小时制。
+    }
 }

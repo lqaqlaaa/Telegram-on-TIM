@@ -1,28 +1,14 @@
 <!-- 声明模块清单与 Android 属性命名空间，不申请网络或设备数据权限。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- 禁止备份临时开关，沿用系统日夜切换并由设置页自绘标题。 -->
+    <!-- 模块只提供框架入口，不在桌面或管理器另设独立配置页。 -->
     <application android:allowBackup="false" android:label="TOT" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <!-- 将该 APK 标记为传统 Xposed 模块。 -->
         <meta-data android:name="xposedmodule" android:value="true" />
         <!-- 在模块管理器中明确首版适配范围。 -->
-        <meta-data android:name="xposeddescription" android:value="为 TIM 4.1.0 (4050) 提供经典日夜气泡，默认关闭。" />
-        <!-- 要求支持新版共享偏好的 LSPosed 兼容接口。 -->
+        <meta-data android:name="xposeddescription" android:value="经典聊天外观。请在 TIM 4.1.0 (4050) 的设置中开启 TOT 并重启 TIM。" />
+        <!-- 保留已验证的 LSPosed 最低兼容版本。 -->
         <meta-data android:name="xposedminversion" android:value="93" />
-        <!-- 让 LSPosed 托管单独的外观开关，宿主无需访问设置应用的私有数据。 -->
-        <meta-data android:name="xposedsharedprefs" android:value="true" />
         <!-- 仅向管理器推荐 TIM，代码中还会独立校验包名与进程。 -->
         <meta-data android:name="xposedscope" android:resource="@array/tot_scope" />
-        <!-- 向桌面开放设置页，外部 Intent 不提供修改设置的指令。 -->
-        <activity android:name=".SettingsActivity" android:exported="true">
-            <!-- 允许从桌面进入同一个设置页。 -->
-            <intent-filter>
-                <!-- 标记面向用户的主入口。 -->
-                <action android:name="android.intent.action.MAIN" />
-                <!-- 将入口加入桌面应用列表。 -->
-                <category android:name="android.intent.category.LAUNCHER" />
-                <!-- 标记为支持传统模块设置入口的页面。 -->
-                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
-            </intent-filter>
-        </activity>
     </application>
 </manifest>

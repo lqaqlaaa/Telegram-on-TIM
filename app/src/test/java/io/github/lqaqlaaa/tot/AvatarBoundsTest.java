@@ -110,4 +110,25 @@ public class AvatarBoundsTest { // 所有输入均使用列表局部的整像素
         assertEquals(AvatarBounds.Motion.RESTORE, AvatarBounds.motion(0f, 0f, false, false, true)); // 原位取得辅助焦点时也走原生恢复路径。
         assertEquals(AvatarBounds.Motion.FOLLOW, AvatarBounds.motion(0f, 0f, false, false, false)); // 原位没有交互时允许开始跟随。
     }
+
+    @Test // 用下一帧验证静止列表也能补定位，临时缺图不能引起无限自刷新。
+    public void boundsColdStartAndRebindRetries() { // 预绘制频率不是重试次数，只有真正执行的回调消耗预算。
+        assertEquals(0, AvatarBounds.retryDelay(0)); // 首次挂接不等滚动就请求下一帧。
+        assertEquals(48, AvatarBounds.retryDelay(1)); // 第一帧仍未装配时错开再查。
+        assertEquals(120, AvatarBounds.retryDelay(2)); // 布局延迟时保留后续检查机会。
+        assertEquals(280, AvatarBounds.retryDelay(3)); // 最后一次补查有明确上限。
+        assertEquals(-1, AvatarBounds.retryDelay(4)); // 耗尽预算后不再自行排队。
+        assertEquals(-1, AvatarBounds.retryDelay(-1)); // 异常计数不创建回调。
+        assertEquals(0, AvatarBounds.retryDelay(0)); // 新绑定从首次机会重新开始。
+    }
+
+    @Test // 首帧、退场和复用即使出现在同一窗口，也不能混用上次绑定的位移。
+    public void retainsOnlyCommittedExitFrame() { // 分开检查窗口焦点、页面结束和实际过渡，避免误冻普通重排。
+        assertEquals(false, AvatarBounds.keepExit(false, false, false, true)); // 首次入场有动画也要算位置。
+        assertEquals(true, AvatarBounds.keepExit(true, true, false, false)); // 页面明确结束时维持末次有效位置。
+        assertEquals(true, AvatarBounds.keepExit(true, false, true, true)); // 失焦并发生退场裁剪时不闪回原位。
+        assertEquals(false, AvatarBounds.keepExit(true, false, true, false)); // 仅弹窗失焦不应冻结列表。
+        assertEquals(false, AvatarBounds.keepExit(true, false, false, true)); // 列表仍在前台时随布局变化定位。
+        assertEquals(false, AvatarBounds.keepExit(false, true, true, true)); // 重绑清除提交资格后绝不借旧画面。
+    }
 }

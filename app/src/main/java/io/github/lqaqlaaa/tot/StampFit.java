@@ -71,6 +71,34 @@ final class StampFit { // 只保存一次测量的距离，不依赖视图、文
         return Math.min(end, spare / 2); // 空间紧张时均摊到两侧，奇数余量留给左边或上边。
     }
 
+    boolean mediaCorner(int areaWidth, int areaHeight, int edge, int bottom, boolean face) { // 表情保护主体；图片须在扣除控制带后仍有足够画面。
+        if (face || edge < 0 || bottom < 0 || areaWidth > 0x00FFFFFF || areaHeight > 0x00FFFFFF) return false; // 未知边距和异常测量不允许在图内绘制。
+        long usableWidth = areaWidth - 2L * edge; // 左右完整保留安全边距，长标签不再硬压成窄字形。
+        long usableHeight = (long) areaHeight - edge - bottom; // 上沿留边和视频下方控制带都不供时间占用。
+        return usableWidth * 2 >= 3L * width && usableHeight >= 3L * height; // 圆底最多占净宽三分之二、净高三分之一，否则转下方。
+    }
+
+    int floatingLeft(int rowWidth, int left, int right, int start, int end, boolean outgoing) { // 下方浮框按物理行坐标定位，允许比媒体本身宽。
+        if (rowWidth > 0x00FFFFFF || left < 0 || right < 0 || (long) left + width + right > rowWidth) return -1; // 行内容区容不下完整时间时不能截字。
+        if (start < 0 || end <= start || end > rowWidth) return -1; // 失效或已滑出行边界的锚点不能借邻行定位。
+        int ideal = outgoing || end - start >= width ? end - width : start; // 一般靠右；窄接收图从左向右伸展以避开头像。
+        int x = Math.max(left, Math.min(ideal, rowWidth - right - width)); // 限制在本行实际内距之间，不改变媒体或行宽。
+        return x < end && x + width > start ? x : -1; // 钳位后必须仍在原锚点下方，不能漂到另一侧。
+    }
+
+    int floatingBottom(int rowHeight, int padding, int anchorBottom, int gap, int limit) { // 从整行已有余量求绝对下内距，与图内的视频控制带无关。
+        if (rowHeight > 0x00FFFFFF || anchorBottom <= 0 || anchorBottom > rowHeight || padding < 0 || padding >= rowHeight || gap <= 0 || limit < 0) return -1; // 零尺寸、负间隔和不可靠行边界一律不改。
+        int free = rowHeight - anchorBottom; // 下方已有空白包括原行内距，不能重复计入。
+        long extra = height + 2L * gap - free; // 浮框上下各留一个净距，仅申请实际缺额。
+        if (extra <= 0) return padding; // 已放得下时复用现有空白，重复定位不再增高。
+        if (free < padding || extra > limit || rowHeight + extra > 0x00FFFFFF) return -1; // 拒绝内容侵入内距、超过单行增量上限或测量溢出。
+        return padding + (int) extra; // 额外高度已经限界，调用方一次写入此绝对值。
+    }
+
+    static boolean keptExtent(int before, int now, int extra) { // 比较重测前后的同一轴，行须完整接收增量，媒体不得缩水。
+        return before > 0 && extra >= 0 && now <= 0x00FFFFFF && now >= (long) before + extra; // 父级只接收部分增高也不算留位成功。
+    }
+
     static boolean overlaps(int x, int y, int width, int height, int left, int top, int right, int bottom) { // 时间和可操作控件使用同一父级坐标，边界相接不算遮挡。
         return width > 0 && height > 0 && right > left && bottom > top && x < right && y < bottom && (long) x + width > left && (long) y + height > top; // 长整数保护滚动或平移后的右下角，零面积不拦截。
     }

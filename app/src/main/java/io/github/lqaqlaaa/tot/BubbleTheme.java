@@ -1,13 +1,13 @@
 package io.github.lqaqlaaa.tot; // 将气泡主题放入模块主包，供绘制端直接调用。
 
-public final class BubbleTheme { // 固定无状态的气泡配色与圆角规则，不依赖 Android 控件。
+public final class BubbleTheme { // 提供 Telegram Android 预设常量与当前圆角，不持有 Android 控件。
     private BubbleTheme() {} // 禁止实例化，调用方只需传入当前气泡的参数。
 
     public static int color(boolean outgoing, boolean night) { // 按发送方向和夜间标志返回不透明 ARGB 底色。
-        if (night) { // 夜间沿用原有的两侧深色底板，不推断正文颜色。
-            return outgoing ? 0xFF2B5278 : 0xFF182533; // 发送用深蓝，接收用更暗的蓝灰。
+        if (night) { // 取官方 darkblue.attheme 的 chat_outBubble 和 chat_inBubble。
+            return outgoing ? 0xFF3E618A : 0xFF232E3B; // 发送用深蓝，接收用更暗的蓝灰。
         }
-        return outgoing ? 0xFFE1FFC7 : 0xFFFFFFFF; // 日间发送用浅绿，接收用纯白。
+        return outgoing ? 0xFFEFFFDE : 0xFFFFFFFF; // 取官方 ThemeColors.java 的默认发送浅绿和接收白色。
     }
 
     public static int forSurface(boolean outgoing, boolean night, int original, float luminance) { // 使用调用方传入的原底 ARGB 和相对亮度选色，不依赖 Android API。
@@ -26,10 +26,9 @@ public final class BubbleTheme { // 固定无状态的气泡配色与圆角规�
         return original; // 中间亮度或夜间浅底均不改色。
     }
 
-    public static float radiusPx(float density) { // 将固定的 12 dp 圆角换算为当前显示密度下的像素值。
-        if (density > 0f && density <= Float.MAX_VALUE / 12f) { // 仅允许乘以 12 不溢出的正密度，排除 NaN 和无穷大。
-            return 12f * density; // 保留小数像素，不提前取整。
-        }
-        return 0f; // 密度无效或换算会溢出时返回零半径。
+    public static float radiusPx(float density) { // 每次创建气泡按当前设置和窗口密度重算，不缓存旧半径。
+        int dp = Appearance.current().radius; // 与设置预览共用 0 至 24 dp 的范围。
+        if (dp == 0 || !(density > 0f) || density > Float.MAX_VALUE / dp) return 0f; // 直角、非法密度及乘法溢出时返回零。
+        return dp * density; // 保留分数像素，交给实际路径按控件尺寸裁限。
     }
 }

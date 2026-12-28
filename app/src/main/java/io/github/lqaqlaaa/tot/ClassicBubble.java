@@ -41,7 +41,11 @@ final class ClassicBubble extends Shape { // 一个实例只服务一个方向�
     protected void onResize(float w, float h) { // 宽高均已扣除外层图层的内缩量。
         path.rewind(); // 先清空上一次尺寸的路径，零尺寸时也不能残留旧轮廓。
         float r = Math.min(radius, Math.min(w / 2.5f, h / 2f)); // 宽度同时容纳两个圆角及半个半径的尾巴，高度至少为两倍半径。
-        if (!(r > 0f)) return; // 空边界或非法半径无需绘制。
+        if (!(w > 0f && h > 0f)) return; // 未测量完成时保持空路径。
+        if (!(r > 0f)) { // 零圆角是明确选择的直角样式，不能把气泡清空。
+            path.addRect(0f, 0f, w, h, Path.Direction.CW); // 直角模式铺满边界，不为已经消失的尾尖留空。
+            return; // 不执行依赖半径的贝塞尔曲线计算。
+        }
         float x = outgoing ? w : 0f; // 选取带尾一侧的外边界为水平起点。
         float u = outgoing ? -r : r; // 横向单位朝向气泡内部，两侧共用同一套控制点。
         float far = outgoing ? 0f : w; // 不带尾的直边贴合另一侧边界。

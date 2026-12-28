@@ -70,6 +70,37 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
         return box; // 已确认表情绘制面，时间层能区分其点击与附加按钮，优先利用选择框内距以免挤在小表情上。
     }
 
+    static ViewGroup sizeSlot(View target) { // 仅供已识别媒体复核本次行内位置，不从列表搜索候选图。
+        View child = target; // 动画外框直接入槽，单图或单表情可能隔一层包装。
+        for (int depth = 0; depth < 2; depth++) { // 不沿引用、相册或未知卡片继续向上猜测归属。
+            if (!(child.getParent() instanceof ViewGroup parent)) return null; // 未挂入本行的旧控件不参与测量。
+            if (parent.getId() == SenderHeader.BUBBLE_SLOT && SLOT.equals(parent.getClass().getName())) { // 同时要求本版气泡编号与模板类名。
+                return parent.getChildCount() == 1 ? parent : null; // 过渡期若有多个内容根，交还宿主布局。
+            }
+            child = parent; // 第二次只允许越过已知媒体的直接包装层。
+        }
+        return null; // 结构过深的控件不参与尺寸接管。
+    }
+
+    static View sizePart(View target) { // 调用方只传 MediaStyle.target 或 find 选中的非引用媒体，普通文字不走此路径。
+        if (target instanceof android.widget.ImageView && target.getId() == ALBUM_PHOTO && "com.tencent.mobileqq.qqui.widget.RoundBubbleImageView".equals(target.getClass().getName())) return target; // 单图与多图同号，后者是文字绘制面。
+        if (target instanceof RelativeLayout frame && frame.getId() != ALBUM_PANEL) { // 只在行动画外框内核对直属主图，不改相册面板。
+            View image = direct(frame, STICKER_IMAGE); // 保留外框、操作项和全屏播放层的原始尺寸规则。
+            return image instanceof android.widget.ImageView && ANIMATION.equals(image.getClass().getName()) ? image : null; // 视频、角标与普通缩略图均不匹配。
+        }
+        if (!(target instanceof ViewGroup box) || !SELECTOR.equals(box.getClass().getName())) return null; // 拒绝其他媒体、引用外层与整行容器。
+        if (!(box.getParent() instanceof ViewGroup frame) || face(frame) != box || !alone(box)) return null; // 单表情复查原始层级，若另有操作项则保留原布局。
+        View part = box.getChildAt(0); // 只缩放选择框内的独立绘制层，不改变承载时间的选择框。
+        return part instanceof ViewGroup extra && !alone(extra) ? null : part; // 扩展层也不能含有其他占位或可交互的子项。
+    }
+
+    private static boolean alone(ViewGroup parent) { // 首个子项已由 face 验证，只排除其余占位。
+        for (int i = 1; i < parent.getChildCount(); i++) { // 不查看附加项的内容或标签。
+            if (parent.getChildAt(i).getVisibility() != View.GONE) return false; // 不可见但仍占空间的按钮同样不能随表情缩放。
+        }
+        return true; // 没有额外占位才允许调整。
+    }
+
     private static View album(ViewGroup frame) { // 只取组合画面，不落在多图外侧的空白边距。
         if (!(direct(frame, ALBUM_PANEL) instanceof RelativeLayout panel) || panel.getVisibility() != View.VISIBLE) return null; // 核对多图专属内面板。
         View picture = direct(panel, ALBUM_PHOTO); // 此编号与单图共用，但多图由 TextView 绘制。

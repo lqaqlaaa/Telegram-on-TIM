@@ -17,7 +17,7 @@ import de.robv.android.xposed.XC_MethodHook; // 同时跟随完整绑定和独�
 import de.robv.android.xposed.XposedBridge; // 成对安装两个范围明确的 UI 回调。
 
 final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法信息，不持有列表行、消息或界面引用。
-    private final TextRunEdges edges = new TextRunEdges(); // 只按弱身份记录与非文字行相邻的断点，不持有聊天列表。
+    private final TextRunEdges edges; // 复用宿主行类型区分混排消息和占位，不持有聊天列表。
     private final Method bind; // 完整绑定在换肤后还会更新字体，须等最外层返回。
     private final Method body; // m 返回宿主当前使用的文字控件。
     private final Method container; // k 仅用于界定选择容器的边界，本身不改。
@@ -33,7 +33,8 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     private volatile boolean ready; // 两个回调都注册成功后才允许处理 UI。
 
     private TextBubbleAdapter(ClassLoader loader, Class<?> owner, Class<?> style, Class<?> content, Method bind) throws Exception { // 在注册前一次核对读操作的签名。
-        Class<?> item = loader.loadClass("com.tencent.mobileqq.aio.msg.AIOMsgItem"); // 只把宿主的行基类用于匹配 UI 参数类型。
+        Class<?> item = loader.loadClass("com.tencent.mobileqq.aio.msg.AIOMsgItem"); // 用同一宿主行基类匹配分组方法和识别混排后项。
+        edges = new TextRunEdges(item); // 消息类型只放行已有下接，换人和组尾仍由 TIM 判断。
         this.bind = bind; // 区分整行重绑与单独的皮肤刷新。
         body = content.getDeclaredMethod("m"); // 取得正文的无参访问器。
         container = content.getDeclaredMethod("k"); // 取得外层选择框的无参访问器。
@@ -82,7 +83,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
                 }
             });
             if (watch == null) throw new IllegalStateException(); // 未取得注册回执不能宣称分界检测已启用。
-            TotEntry.log("文字与非文字行的分界检测已就绪。"); // 只报告能力状态，不报告出现过何种消息。
+            TotEntry.log("文字分界检测已就绪，跨类型消息下接沿用 TIM 分组。"); // 只报告能力状态，不报告出现过何种消息。
         } catch (Exception | LinkageError error) { // 混排检测不可用时保持已成功注册的文字回调。
             TotEntry.log("文字分界接口不可用，沿用 TIM 分组：" + error.getClass().getSimpleName()); // 区分原生分组回退和整个模块失效。
         }
@@ -143,7 +144,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             return; // 保留原生字体、内距及背景。
         }
         BubblePosition original = BubblePosition.from(group.invoke(styles, row)); // 保留 TIM 对换人、时间和独立消息的判断。
-        BubblePosition position = edges.resolve(row, original); // 只移除已确认跨越非文字行的连接，不增加宿主未给出的连接。
+        BubblePosition position = edges.resolve(row, original); // 原生下接在图片、表情前仍画无尾圆角；原生单条和组尾绝不补连。
         float density = target.getResources().getDisplayMetrics().density; // 使用当前窗口密度而非模块设置页的密度。
         BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 复用工厂的分组外距，额外计算可测量的正文留白。
         if (box == null) return; // 无有效像素时不得只改变文字。
@@ -153,6 +154,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         View surfaceView = target; // 恢复闭包只持有本轮的控件和样式快照，不捕获消息行。
         Padding prior = new Padding(surfaceView); // 保存四边、方向与静态着色，避免换肤时沿用旧值。
         Runnable pending = null; // 字体调整完成但监听尚未登记时，由创建方负责撤回。
+        Runnable ink = null; // 字色和底板必须成对恢复，即使本行没有安装其他装饰。
         TextBinding installed = null; // 区分登记中断和行级附加处理失败，避免重复还原。
         boolean padded = false; // 写内距中途失败时四边可能不完整，不能只按最终值识别。
         try { // 先处理可能自带内距的背景，再写最终排版。
@@ -166,10 +168,13 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
                 if (!nativeFont) TotEntry.log("保留原生文字度量，气泡继续生效：" + issue.getClass().getSimpleName()); // 不记录文案和异常消息。
                 nativeFont = true; // 只限制提示，不阻止后续控件正常调整。
             }
+            ink = HostPalette.recolor(text, fill); // 按实际已经安装的底色调整前景，不再等整行附加回调。
+            Runnable restoreInk = ink; // 捕获本次成功的前景恢复动作。
             Runnable undo = pending; // 只向重绑回调交付本次实际成功的恢复动作。
             installed = new TextBinding(content, surfaceView, text, position, box, () -> { // 登记成功后恢复责任移交给当前绑定。
                 try { // 即使某个文字属性无法恢复，也继续交还背景和内距。
-                    if (undo != null) undo.run(); // 未改字号时仅交还背景和边距。
+                    restoreInk.run(); // 优先交还原始颜色状态表。
+                    if (undo != null) undo.run(); // 独立恢复字号、行高和行距。
                 } finally { // 分别核对背景和内距，避免只换图后遗留上一条的间距。
                     prior.restore(surfaceView, old, background, box, false); // 仅撤回仍属于本次模块写入的属性。
                 }
@@ -181,6 +186,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
                     if (TextBinding.find(content) == installed) TextBinding.reset(content); // 保证不会误撤后来接管此组件的新绑定。
                 } else { // 登记尚未成功，没有绑定可以代为执行恢复。
                     try { // 字体调整内部失败时已经自行回退，只有成功返回的操作需要执行。
+                        if (ink != null) ink.run(); // 登记失败时仍须撤销已经完成的改色。
                         if (pending != null) pending.run(); // 登记阶段失败也恢复字号、行距和高度。
                     } finally { // 字体清理异常不能让底图和内距继续残留。
                         prior.restore(surfaceView, old, background, box, !padded); // 兼容背景或内距写到一半即失败的情况。

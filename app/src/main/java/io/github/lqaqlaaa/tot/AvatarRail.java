@@ -1,5 +1,8 @@
 package io.github.lqaqlaaa.tot; // 只在模块内部接收本次绑定的视图和原生接边。
 
+import android.app.Activity; // 仅确认当前宿主窗口是否正在结束，不依赖 TIM 的页面类。
+import android.content.Context; // 从本列表的上下文寻找所属窗口。
+import android.content.ContextWrapper; // 兼容主题包装，不持有其他会话的页面。
 import android.graphics.Canvas; // 在列表坐标系里直接画原头像，不生成缓存图片。
 import android.graphics.Rect; // 复用可见区和相对于行根的点击范围。
 import android.graphics.drawable.LayerDrawable; // 识别气泡外侧不应计入尾部的透明间距。
@@ -21,7 +24,7 @@ import java.util.Arrays; // 仅在实际屏幕顺序与子视图顺序不同时�
 import java.util.IdentityHashMap; // 按直接子视图实例定位绑定，避免逐行反查整表。
 import java.util.WeakHashMap; // 用弱键和弱值索引各个独立的列表层。
 
-final class AvatarRail implements View.OnAttachStateChangeListener { // 每个绑定只管理自身改过的控件状态。
+final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayoutChangeListener, ViewTreeObserver.OnPreDrawListener { // 每个绑定只管理自身改过的控件状态。
     private static final WeakHashMap<ViewGroup, WeakReference<Layer>> LAYERS = new WeakHashMap<>(); // 全局不经图层反向强持有列表。
     private static final Runnable SKIP = () -> { }; // 无效输入也允许调用方无条件执行一次清理。
     private static int reported; // 仅在主线程按结果类别各提示一次，不记录任何行信息。
@@ -31,6 +34,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
     private final BubblePosition position; // 只使用本次绑定传入的上下接边。
     private View item; // 行根外可能还有包装层，索引以列表直接子项为准。
     private Layer layer; // 离屏立即断开对列表层的引用。
+    private ViewTreeObserver pending; // 仅在已挂窗但暂离列表的复用行上等待父链复位。
+    private boolean loaded; // 空图可以预先移动原生外框，但不能代替别行或借出跨行入口。
     private View carrier; // 仅平移原生头像本身或不包含其他可见分支的独立外槽。
     private float writtenX, writtenY; // 分轴记录自己从零写入的平移量，不能覆盖宿主之后的写入。
     private int itemTop, itemBottom, bubbleTop, bubbleBottom; // 区分整行物理边界与扣去外间距的气泡轮廓。
@@ -64,6 +69,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         WeakReference<AvatarRail> handle = new WeakReference<>(binding); // 让外部清理表不会通过返回值保活视图。
         row.addOnAttachStateChangeListener(binding); // 兼容列表尚未把行放入窗口时的预绑定。
         try { // 同步挂接失败时不能遗留下一次重绑会重复工作的监听。
+            row.addOnLayoutChangeListener(binding); // 同窗换父不保证触发进出窗口事件，真实布局时再验归属。
             if (row.isAttachedToWindow()) binding.onViewAttachedToWindow(row); // 已挂接的复用行不等待下一次进屏。
         } catch (RuntimeException | LinkageError failure) { // 未向行装饰交付清理句柄之前就地还原。
             binding.close(); // 移除本行监听与已注册的局部状态。
@@ -92,7 +98,35 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
 
     @Override // 重入窗口时只使用当前列表，不向新位置出借旧行头像。
     public void onViewAttachedToWindow(View view) { // 监听只安装在本次行根上。
-        if (closed || layer != null) return; // 防止重复注册和已失效回调。
+        connect(); // 能确认父链时立刻加入本帧，不延迟初次定位。
+        if (closed || layer != null || pending != null || !row.isAttachedToWindow()) return; // 只为暂时无父的挂窗行安排一次补查。
+        pending = row.getViewTreeObserver(); // RecyclerView 临时摘下复用行时仍可从挂窗信息拿到窗口观察器。
+        pending.addOnPreDrawListener(this); // 即使放回原坐标而没有行布局通知，也能在绘制前补上登记。
+        row.postInvalidateOnAnimation(); // 本次绑定若晚于预绘制，主动请求下一帧而不等滚动。
+    }
+
+    private void unwatch() { // 不允许旧绑定的窗口回调进入复用后的行。
+        if (pending != null && pending.isAlive()) pending.removeOnPreDrawListener(this); // 解除实际登记的观察器，不误删列表层监听。
+        pending = null; // 释放旧窗口，允许下一次挂接重新登记。
+    }
+
+    @Override // 只在父链尚未确定或发生变化时重新关联，不在每次布局重置跟随位置。
+    public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) { // 父项暂时拆装不一定触发窗口回调。
+        if (!closed && row.isAttachedToWindow() && (layer == null || item.getParent() != layer.list || !inside(row, item))) onViewAttachedToWindow(row); // 依照当前层次归还旧列表并补入新列表。
+    }
+
+    @Override // 当前帧预绘制回调列表可能已形成快照，新加的列表监听要到下帧才会自然执行。
+    public boolean onPreDraw() { // 仅处理正常挂接路径暂时找不到父级的行。
+        if (pending == null) return true; // 旧回调即使仍在分发快照里，也不能干扰新绑定。
+        unwatch(); // 先解除一次性监听，后续父链变化由布局或挂接通知接续。
+        connect(); // 当前行已被放回列表时立即登记。
+        return layer == null || layer.onPreDraw(); // 直接核验本帧几何，不为补登记取消宿主绘制。
+    }
+
+    private void connect() { // 初次绑定、挂接、布局和临时摘挂后的补查共用同一登记入口。
+        if (closed || !row.isAttachedToWindow()) return; // 过期回调不得重新建立列表层。
+        if (layer != null && item.getParent() == layer.list && inside(row, item)) return; // 正常重排不重复添加成员。
+        if (layer != null) leave(); // 换父先撤销旧代理和位移，再登记新列表。
         View child = row; // 从行根向外寻找最近的列表。
         while (child.getParent() instanceof ViewGroup parent) { // 保留当前子层作为命中列表时的直接子项。
             if (isList(parent)) { // 遇到内层列表即停止，绝不跨到外层页面。
@@ -106,7 +140,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
                 layer = current; // 建立本次挂接关系。
                 item = child; // 未注册的其他直接子项将自然成为分界。
                 current.members.add(this); // 只登记当前窗口内的绑定。
-                current.invalidate(); // 已挂接行重绑时也重新计算旧画面。
+                unwatch(); // 父链已确认，不再保留单行预绘制监听。
+                current.wake(); // 主动驱动真实列表绘制，未布局的零尺寸覆盖层不能可靠唤醒窗口。
                 return; // 不再尝试更外层的列表。
             }
             child = parent; // 继续沿当前行的真实父链向上。
@@ -122,10 +157,12 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         if (closed) return; // 旧句柄重复执行不会影响下一轮绑定。
         closed = true; // 禁止稍后收到的挂接回调再次注册。
         row.removeOnAttachStateChangeListener(this); // 永久解绑不再监听进出窗口。
+        row.removeOnLayoutChangeListener(this); // 下一次复用不得触发本次的换父补查。
         leave(); // 与临时离屏共用可逆清理路径。
     }
 
     private void leave() { // 在解除列表引用前先归还宿主控件。
+        unwatch(); // 从未找到列表的行也必须清理等待中的窗口监听。
         if (layer == null) return; // 兼容从未入窗和已经离屏的行。
         layer.removeBinding(this); // 先按当前段关系撤销热区、重复头像避让及纵向位移。
         avatar = null; // 回屏时重新从本行获取，不保留离屏来源。
@@ -141,13 +178,18 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         avatar = next == row || next == bubble ? null : next; // 不能把行根或气泡当作头像。
     }
 
-    private boolean hasPhoto() { // 选源、转交和覆盖绘制共用同一份实时检查。
+    private boolean hasPhoto() { // 跨行转交、退场保留和实际绘制都要求真实图片已经就绪。
+        return hasFrame() && loaded; // 不能因空头像框有尺寸就绘制或隐藏别行头像。
+    }
+
+    private boolean hasFrame() { // 原生行内移动只需要已挂窗且尺寸有效的外框，可先于异步图片到达。
         if (closed || layer == null || avatar == null || !avatar.isAttachedToWindow() || !avatar.isShown()) return false; // 离屏或隐藏的外框不再提供照片。
         if (avatar.getWidth() <= 0 || avatar.getHeight() <= 0 || !inside(avatar, row) || !inside(row, item) || item.getParent() != layer.list) return false; // 未测量和已换父控件不参与。
         if (inside(bubble, avatar) || inside(avatar, bubble)) return false; // 正文装饰不是行头像。
         if (!(avatar.getParent() instanceof View frame) || frame.getId() != SenderHeader.AVATAR_SLOT || frame.getHeight() <= 1) return false; // 组中或组末的一像素占位不等于有效来源，不能放大旧图。
         View photo = avatar.findViewById(SenderHeader.AVATAR_IMAGE); // 仅复查 TIM 4050 外框里的原生图片状态。
-        if (!(photo instanceof ImageView image) || image.getParent() != avatar || !image.isAttachedToWindow() || !image.isShown() || image.getAlpha() <= 0f || image.getWidth() <= 0 || image.getHeight() <= 0 || image.getDrawable() == null) return false; // 等待宿主交付可绘制内容，不显示隐藏或空白外框。
+        if (!(photo instanceof ImageView image) || image.getParent() != avatar || !image.isAttachedToWindow() || !image.isShown() || image.getWidth() <= 0 || image.getHeight() <= 0) return false; // 未完成真实布局或已隐藏的图片不能用作定位依据。
+        loaded = image.getAlpha() > 0f && image.getDrawable() != null; // 不读取图像内容，淡入前仅允许原生控件在本行预定位。
         for (View v = avatar; v != layer.list; ) { // 检查外框到当前列表的实时透明状态。
             if (!(v.getAlpha() > 0f) || !(v.getParent() instanceof View parent)) return false; // 不强行显示宿主主动透明的分支。
             v = parent; // 只沿当前行的父链检查。
@@ -172,6 +214,15 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         return child; // 不能提升时仍可移动头像外框自身。
     }
 
+    private AvatarBounds.Motion interaction() { // 只有已核实的头像分支才会查询交互状态。
+        boolean assistFocus = false; // 未启用辅助服务时无需逐帧再查询头像内部节点。
+        if (Build.VERSION.SDK_INT >= 29 && layer.access != null && layer.access.isEnabled()) { // 只在可跨行的平台检查辅助焦点，不把服务总开关当成焦点。
+            View photo = avatar.findViewById(SenderHeader.AVATAR_IMAGE); // 仅核对头像分支，不访问服务列表或聊天内容。
+            assistFocus = avatar.isAccessibilityFocused() || carrier.isAccessibilityFocused() || (photo != null && photo.isAccessibilityFocused()); // 图片、外框和随动父槽任一获焦都要保护。
+        }
+        return AvatarBounds.motion(writtenX, writtenY, avatar.isPressed() && gesture == null, carrier.hasFocus(), assistFocus); // 已转交的跨行手势不算原位按压。
+    }
+
     private boolean measure() { // 取得真实可达范围，不用父槽的旧位置限制整支移动。
         View next = branch(); // 重排和多选可能让上次的独占分支失效。
         if (next != carrier) { // 不在新分支上继承旧偏移。
@@ -179,12 +230,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
             carrier = next; // 以下几何统一采用当前独立外槽。
         }
         if (carrier.getTranslationX() != writtenX || carrier.getTranslationY() != writtenY) return false; // 宿主已接管任一轴时不冻结旧位置，也不覆盖新位移。
-        boolean assistFocus = false; // 未启用辅助服务时无需逐帧再查询头像内部节点。
-        if (Build.VERSION.SDK_INT >= 29 && layer.access != null && layer.access.isEnabled()) { // 只在可跨行的平台检查辅助焦点，不把服务总开关当成焦点。
-            View photo = avatar.findViewById(SenderHeader.AVATAR_IMAGE); // 仅核对头像分支，不访问服务列表或聊天内容。
-            assistFocus = avatar.isAccessibilityFocused() || carrier.isAccessibilityFocused() || (photo != null && photo.isAccessibilityFocused()); // 图片、外框和随动父槽任一获焦都要保护。
-        }
-        AvatarBounds.Motion motion = AvatarBounds.motion(writtenX, writtenY, avatar.isPressed() && gesture == null, carrier.hasFocus(), assistFocus); // 已转交的跨行手势不算原位按压。
+        AvatarBounds.Motion motion = interaction(); // 退场保留与正常定位遵守同样的按压和焦点保护。
         if (motion != AvatarBounds.Motion.FOLLOW) { // 在拒绝迁移时同时决定帧尾动作，避免辅助焦点和键盘焦点走不同路径。
             placed = motion == AvatarBounds.Motion.HOLD; // 仅保留本模块已有的行内纵移；屏外停放的控件必须归位。
             return false; // 焦点或原生按压结束后，下一帧自然恢复常规测量。
@@ -264,7 +310,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
 
         @Override // 两个接收行分别保留其触点相对完整头像的位置。
         public boolean onTouchEvent(MotionEvent event) { // 不接管始于头像外的列表滚动和正文点击。
-            if (!owned() || !source.linked()) { // 重绑、隐藏或无障碍切换后失效。
+            if (!owned() || layer.holding || !source.linked()) { // 退场画面不再接收新手势，重绑与无障碍切换同样立即失效。
                 cancel(); // 防止旧行触发延迟长按。
                 return false; // 其他操作归还宿主。
             }
@@ -318,7 +364,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         restoreOffset(); // 最后恢复真实外槽位置。
     }
 
-    private static final class Layer extends View implements ViewTreeObserver.OnPreDrawListener, AccessibilityManager.TouchExplorationStateChangeListener { // 每个列表只注册一组监听。
+    private static final class Layer extends View implements Runnable, ViewTreeObserver.OnPreDrawListener, AccessibilityManager.TouchExplorationStateChangeListener { // 每个列表只注册一组监听。
         final ViewGroup list; // 仅处理最近的聊天列表。
         final AccessibilityManager access; // 仅判断是否保留原生交互，不查询服务列表。
         final Rect slot = new Rect(); // 复用子控件热区，避免滚动时分配临时矩形。
@@ -331,19 +377,108 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         long[] order = new long[16]; // 高位是有符号屏幕纵坐标，低位是直接子项下标。
         int listX, listY; // 同一帧只取一次列表窗口原点。
         boolean overlayBlocked; // 不支持覆盖绘制时仍允许原生行内定位。
+        final Activity screen; // 随列表层销毁，不在全局索引强持有页面。
+        final ViewTreeObserver.OnWindowFocusChangeListener focus = this::windowChanged; // 单独观察窗口，避免覆盖 View 自己的焦点回调。
+        int pass; // 每个列表合并补帧次数，同批挂接不为每行建定时器。
+        boolean queued, unsettled, committed, focusedOnce, holding; // 分别表示待补帧、等待布局、存在有效提交、曾获窗口焦点和退场保留。
 
         Layer(ViewGroup list) { // 图层不接管触摸，也不参与列表的子行测量。
             super(list.getContext()); // 与当前列表使用同一个窗口上下文。
             this.list = list; // 不从全局查找聊天页面。
+            screen = activity(list.getContext()); // 只解析一次本列表所属的宿主页面。
+            focusedOnce = list.hasWindowFocus(); // 入场尚未获焦与离开时失去焦点不能混为一谈。
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); // 不把重复绘制暴露为另一个可操作头像。
             observer = list.getViewTreeObserver(); // 监听实际挂接窗口而非独立的模块视图树。
             list.getOverlay().add(this); // 不重新挂载原头像，不改变宿主行布局。
             access = list.getContext().getSystemService(AccessibilityManager.class); // 用当前窗口服务识别无障碍状态，缺失时保守回退。
             if (access != null) access.addTouchExplorationStateChangeListener(this); // 读屏触摸探索启用时立即归还原生节点，其他服务不禁用滚动跟随。
             observer.addOnPreDrawListener(this); // 一次处理滚动、布局、动画和可视区变化。
+            observer.addOnWindowFocusChangeListener(focus); // 首次获焦或退场取消时，即使没有滚动也重新检查。
         }
 
-        void release(AvatarRail source) { // 失去组内任一绑定时归还同组所有原生入口。
+        private static Activity activity(Context context) { // 从当前视图的主题包装向外查找，不解析业务对象。
+            for (int i = 0; i < 12 && context instanceof ContextWrapper wrapper; i++) { // 限制深度，异常循环包装不能阻塞界面线程。
+                if (context instanceof Activity host) return host; // 只使用当前窗口所属页面的结束状态。
+                context = wrapper.getBaseContext(); // 去掉一层主题或配置包装。
+            }
+            return null; // 无明确页面仍可依据窗口失焦和实际过渡共同判断。
+        }
+
+        private void windowChanged(boolean focused) { // 焦点变化不一定伴随列表布局。
+            if (members.isEmpty()) return; // 已移除的列表不再唤醒窗口。
+            if (focused) { // 首次入场、返回和取消退出都要核实最新布局。
+                focusedOnce = true; // 后续失焦才可能是实际离场。
+                wake(); // 清除上次退场的保留资格并请求真实绘制。
+            } else list.invalidate(); // 仅失焦不复位，下一帧再核对是否确实处于过渡。
+        }
+
+        private void cancelRetry() { // 取消当前列表唯一的补帧任务。
+            if (queued) list.removeCallbacks(this); // 从实际投递的列表队列移除，不能只清布尔标志。
+            queued = false; // 已出队的旧任务也不再获得执行资格。
+        }
+
+        private void schedule() { // 只在绑定后及第一次布局尚不稳定时有限补帧。
+            if (queued || members.isEmpty() || !list.isAttachedToWindow()) return; // 同一列表只保留一个请求。
+            int delay = AvatarBounds.retryDelay(pass); // 滚动不重置预算，长期缺图不会无限刷新。
+            if (delay < 0) return; // 用尽预算后只响应宿主自己的布局和绘制。
+            queued = true; // 标明已有待执行请求，合并同批绑定。
+            list.postOnAnimationDelayed(this, delay); // 在动画阶段唤醒列表，随后预绘制再读最终几何。
+        }
+
+        void wake() { // 挂接和重绑不能只让尚无尺寸的覆盖层失效。
+            committed = false; // 绑定集合变了，上一帧没有保留资格。
+            if (pass != 0) cancelRetry(); // 新绑定不能排在旧绑定的长延时之后。
+            pass = 0; // 仅新一轮绑定或窗口恢复才重新给出补帧预算。
+            invalidate(); // 清掉覆盖层可能缓存的旧绘制指令。
+            list.invalidate(); // 主动要求当前窗口绘制，不依赖下一次滚动。
+            schedule(); // 额外核对一帧，覆盖宿主在本轮预绘制之后的回写。
+        }
+
+        @Override // 只重新请求绘制，不在异步任务中保存或写入旧行坐标。
+        public void run() { // 最终位置始终由当前帧仍有效的成员计算。
+            if (!queued) return; // 已取消请求不得复活退场或旧绑定。
+            queued = false; // 只有执行过的请求才会消耗一次机会。
+            if (members.isEmpty() || !list.isAttachedToWindow()) return; // 最后一行离屏后不推动旧窗口。
+            pass++; // 限制本次绑定的自发补帧次数。
+            list.invalidate(); // 真正的计算留到本次布局完成之后。
+        }
+
+        private boolean transitioning() { // 仅在曾获焦的窗口失焦后检查是否正在裁剪或变换。
+            if (!list.getLocalVisibleRect(visible) || visible.width() < viewport.width() || visible.height() < viewport.height()) return true; // 转场暂时缩小的可见区不是新的组尾。
+            for (View v = list; v != null; v = v.getParent() instanceof View parent ? parent : null) { // 检查列表与页面外层，不查询业务内容。
+                if (!flat(v) || v.getAlpha() < 1f || v.getTranslationX() != 0f || v.getTranslationY() != 0f || (v.getAnimation() != null && !v.getAnimation().hasEnded())) return true; // 识别滑出、淡出和缩放过渡。
+            }
+            return false; // 普通弹窗失焦仍按真实列表几何计算。
+        }
+
+        private boolean retainExit() { // 仅在末帧仍属于原绑定且可安全保留时跳过退场重排。
+            boolean lost = focusedOnce && !list.hasWindowFocus(); // 初次进窗没有焦点也不能跳过首帧。
+            if (!AvatarBounds.keepExit(committed, screen != null && screen.isFinishing(), lost, lost && transitioning())) return false; // 既非页面结束又无失焦转场时正常跟随。
+            if (!list.isAttachedToWindow() || nativeOnly()) return false; // 已离屏或触摸探索优先归还原生交互。
+            boolean live = false; // 移除当前行后，旧的整层提交标志不能证明还留有有效来源。
+            for (int i = 0; i < members.size(); i++) { // 确认没有换父、重绑或被宿主接管的旧分支。
+                AvatarRail b = members.get(i); // 只使用本列表已提交的绑定。
+                if (!b.placed) continue; // 未提交的行没有旧位置可保留。
+                if (b.closed || b.item.getParent() != list || !inside(b.row, b.item) || !inside(b.bubble, b.row) || !b.bubble.isShown()) return false; // 行已失去归属时不得借用旧画面。
+                if (b.leader == null || b.leader.layer != this || b.leader.closed || !b.leader.placed || b.leader.leader != b.leader) return false; // 已撤销或换组的代表不能继续支撑其他行的避让。
+                if (b.relay != null && (b.relay.source != b.leader || !b.relay.owned())) return false; // 剩余分段必须仍归同一来源和原行所有。
+                if (b.carrier != null && (!b.hasPhoto() || !b.avatar.isEnabled() || !b.carrier.isEnabled() || b.branch() != b.carrier || b.carrier.getTranslationX() != b.writtenX || b.carrier.getTranslationY() != b.writtenY || b.interaction() != AvatarBounds.Motion.FOLLOW)) return false; // 先验真实头像，再保护禁用状态、按压、焦点和位移所有权。
+                if (b.leader == b) { // 只有仍在成员表中的真实代表能使末帧继续有效。
+                    if (b.carrier == null || (b.drawing && !b.linked())) return false; // 代表已丢失外槽或覆盖绘制失去依据时不得冻结。
+                    live = true; // 至少还有一处已核实的原生或跨行头像。
+                }
+            }
+            return live; // 只保留仍有真实来源的安全画面，不能靠失效的提交标志冻结空列表。
+        }
+
+        private void cancelGestures() { // 退场可能先触发回收，也可能先触发预绘制，两条路径都立即终止转交。
+            for (int i = 0; i < members.size(); i++) { // 不取消宿主自行处理的原生按压。
+                Relay active = members.get(i).gesture; // 只找实际接收过跨行按下事件的来源。
+                if (active != null) active.cancel(); // 先清除手势归属再发取消，防止退出期间误触长按。
+            }
+        }
+
+        void release(AvatarRail source) { // 来源或必需的热区失效时归还同组所有原生入口。
             if (source == null) return; // 尚未提交的行不影响其他分组。
             for (int i = 0; i < members.size(); i++) { // 只在离屏、解绑和绘制失败时核对该列表。
                 AvatarRail b = members.get(i); // 不访问其他窗口。
@@ -352,11 +487,31 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         }
 
         void removeBinding(AvatarRail old) { // 离开前清理同段临时状态，不向下一行出借头像。
-            release(old.leader); // 包括没有头像但正在接收触摸的行。
-            old.reset(); // 异常途中未完整关联的状态也可独立归还。
-            members.remove(old); // 不再持有已离屏的行。
-            invalidate(); // 其他有效行将重新确定代表。
+            AvatarRail source = old.leader; // 归还前只暂存代表身份，不缓存已回收行的外框或点击代理。
+            AvatarRail routed = old.relay == null ? null : old.relay.source; // 即使分段尚未完成提交，也要知道哪张覆盖图依赖这块热区。
+            members.remove(old); // 先排除已关闭或已换父的行，避免它让其他安全来源的退场校验必然失败。
+            old.reset(); // 无条件撤销本行绘制、热区、手势和仍归本模块的位移，退场也不延后。
+            release(old); // 移走真实来源时同步解除所有指向它的避让和代理，不允许其他行持有已回收的来源。
+            if (routed != null && routed != old) release(routed); // 缺少一个分段也不能继续显示依赖该热区的跨行头像。
+            boolean keep = false; // 默认按正常回收处理，不因上一帧正在退场就跳过核验。
+            if (committed && !members.isEmpty()) { // 首帧、重绑尚未提交或末行退出都没有可继承的画面。
+                try { // 退场判定会访问宿主窗口，异常不得阻止解绑和末行清理。
+                    keep = retainExit(); // 只复查剩余成员，兼容先回收普通同组行、后收到退场预绘制的顺序。
+                } catch (RuntimeException | LinkageError ignored) { // 无法证明新状态安全时回退到原生路径。
+                    report(1024, "头像：回收时无法确认剩余退场位置，已放弃保留并重新核验布局。"); // 只输出故障类别，不包含行信息。
+                }
+            }
+            if (keep) { // 非来源且不承接热区的行离开时，其他安全位置不必闪回行首。
+                holding = true; // 先阻止新代理事件，避免取消旧手势期间重入投递。
+                cancelGestures(); // 不等待下一帧才停止剩余转交手势。
+            } else { // 正常滚动、重绑和不安全的退场都必须重新确定代表。
+                committed = false; // 作废旧布局，下一次预绘制重新计算真实接边。
+                if (source != old && source != routed) release(source); // 撤销尚未因来源或热区消失而清理的原组。
+            }
+            invalidate(); // 立即让旧覆盖绘制失效，只能重画仍有效的来源。
             if (!members.isEmpty()) return; // 同一列表仍需共用预绘制监听。
+            cancelRetry(); // 原列表不再有绑定，立即撤销排队的补帧。
+            if (observer.isAlive()) observer.removeOnWindowFocusChangeListener(focus); // 与创建时的窗口监听成对解除。
             if (access != null) access.removeTouchExplorationStateChangeListener(this); // 末行离屏后解除系统服务引用。
             if (observer.isAlive()) observer.removeOnPreDrawListener(this); // 只移除自己的监听。
             list.getOverlay().remove(this); // 不清理宿主的其他装饰。
@@ -370,7 +525,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
         @Override // 系统状态切换时不等待下一次列表滚动。
         public void onTouchExplorationStateChanged(boolean enabled) { // 主线程同步撤销旧位移和转交。
             if (enabled) for (int i = 0; i < members.size(); i++) members.get(i).reset(); // 恢复原头像所在位置及其原生焦点边界。
-            invalidate(); // 退出触摸探索后按当前布局重新核验。
+            wake(); // 辅助状态改变后不能沿用旧的退场资格，主动刷新实际列表。
         }
 
         int localTop(View child) { // 同时刷新共用缓冲中的窗口横坐标。
@@ -395,6 +550,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
             listX = xy[0]; // 后续保留原头像栏的横向位置。
             listY = xy[1]; // 纵向相对列表定位而不是相对整屏。
             int count = list.getChildCount(); // 所有直接子项都占一个排序位置，不能只看已注册的行。
+            unsettled = count == 0; // 已挂窗但尚无直接子项时保留有限的补帧机会。
             if (order.length < count) order = new long[count * 2]; // 仅在超过容量时扩容，不按帧创建集合。
             boolean sorted = true; // 普通顺序滚动通常不需要额外排序。
             for (int i = 0; i < count; i++) { // 一次收集真实屏幕位置。
@@ -404,7 +560,10 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
             if (!sorted) Arrays.sort(order, 0, count); // 只排序有内容的区间，不依赖适配器或消息次序。
             for (int i = 0; i < members.size(); i++) { // 每条已绑定行只读取一次气泡范围。
                 AvatarRail b = members.get(i); // 按挂接关系校验直接子项。
-                if (b.item.getParent() != list || !inside(b.row, b.item) || !inside(b.bubble, b.row) || !b.bubble.isShown() || b.item.getHeight() <= 0 || b.bubble.getHeight() <= 0) continue; // 临时移除或布局未完成的行不作为连接桥。
+                if (b.item.getParent() != list || !inside(b.row, b.item) || !inside(b.bubble, b.row) || !b.bubble.isShown() || b.item.getHeight() <= 0 || b.bubble.getHeight() <= 0) { // 临时移除或布局未完成的行不作为连接桥。
+                    unsettled = true; // 首次测量不完整时不能只能等滚动重算。
+                    continue; // 其他行仍按真实位置独立分组。
+                }
                 b.itemTop = localTop(b.item); // 直接子项的上沿约束原生热区。
                 b.itemBottom = b.itemTop + b.item.getHeight(); // 重叠只断开相邻两行，不影响整个列表。
                 b.bubbleTop = localTop(b.bubble); // 控件几何不依赖内容类型或正文。
@@ -510,8 +669,13 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
                 AvatarRail b = at(i); // 没有图片的行仍提供接边和热区。
                 b.refresh(); // 允许宿主挂接后才创建的头像进入候选。
                 b.ready = false; // 每帧重新确认真实外框和图片。
-                if (!b.hasPhoto()) continue; // 隐藏、未加载或已换父的头像不提供图像。
+                if (!b.hasFrame()) continue; // 隐藏、占位和已换父的头像都不能参与移动。
+                if (!b.loaded) { // 原生头像图像可能迟于外框和气泡首次布局。
+                    separate = true; // 只预移本行原生外框，不转交、不停放也不冒用空图。
+                    unsettled = true; // 等待宿主加载完成后再核对是否可以合组。
+                }
                 if (!b.measure()) { // 焦点、按压、动画或原有代理使分支不能安全迁移。
+                    unsettled = true; // 进场动画或宿主回写可能只持续数帧，有限复核后仍尊重宿主。
                     separate = true; // 只在当前组保留各自入口，其他组照常随动。
                     continue; // 其他行仍可移动自己独立的头像。
                 }
@@ -528,8 +692,9 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
                 }
             }
             if (source == null) { // 没有可以安全移动的原生照片时不制造占位。
+                if (first.bubbleTop < viewport.bottom && bottom > viewport.top) unsettled = true; // 仅为实际可见的缺图段申请补查。
                 if (first.bubbleTop < viewport.bottom && bottom > viewport.top) report(8, "头像：当前段暂无可移动的已加载头像，保留原生控件并等待后续布局。"); // 只报告首次实际未命中。
-                return; // 帧尾归还未使用的位移，不主动轮询。
+                return; // 帧尾归还未使用的位移，只允许本次绑定剩余的补查机会。
             }
             boolean cross = !separate && distance != 0 && forward(source, start, end); // 原生路径能够准确对齐时完全不使用覆盖层。
             if (!cross && (distance == Long.MAX_VALUE || source.nearest >= viewport.bottom || (long) source.nearest + source.avatar.getHeight() <= viewport.top)) separate = true; // 原生代表落在视口外或无法容纳时，不能把组内其他可见入口移走。
@@ -538,7 +703,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
                 if (!cross || !b.keepRelay) b.clearRelay(); // 任一热区失败则成组撤销已装部分。
                 if (!cross || b != source) b.stopDrawing(); // 保证同段最多一张覆盖图。
                 if (separate && !b.ready) continue; // 无法接管的行在帧尾按所有权清理或冻结。
-                b.leader = separate ? b : source; // 任一方离屏时可撤回整个连续段的临时状态。
+                b.leader = separate ? b : source; // 记录真实代表，回收时区分来源、热区承接行和普通同组行。
                 b.placed = true; // 只有提交的热区或原生位移才允许保留。
                 if (!b.ready) { // 本行仅提供分组边界或热区。
                     b.restoreOffset(); // 图片被隐藏或卸载后不再沿用旧位置。
@@ -551,7 +716,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
                 }
                 b.shift(!separate && (cross || b != source)); // 只对已由可操作代表替代的入口做整体避让。
             }
-            if (cross) report(1, "头像：已按组尾和可视底跨行定位，可见热区已转交原生头像。"); // 记录实际走通的转交路径。
+            if (!source.loaded) report(512, "头像：原生外框已完成布局，等待图片就绪，暂不转交跨行点击。"); // 不能把预定位误报为已显示真实图片。
+            else if (cross) report(1, "头像：已按组尾和可视底跨行定位，可见热区已转交原生头像。"); // 记录实际走通的转交路径。
             else if (separate) report(16, "头像：触摸探索、独立交互或空间限制，保留各行原生入口并在行内定位。"); // 说明没有合并的原因。
             else if (distance != 0) report(2, "头像：跨行热区无法完整转交，已采用最接近目标的原生位置。"); // 触摸冲突不再导致全段停用。
             else report(32, "头像：已用原生控件对齐组尾或可视底，保留原生点击与长按。"); // 不将单纯注册监听误报为实际对齐。
@@ -559,22 +725,34 @@ final class AvatarRail implements View.OnAttachStateChangeListener { // 每个�
 
         @Override // 每个列表只使用一处预绘制回调处理当前挂接行。
         public boolean onPreDraw() { // 不取消宿主绘制，不用定时器推动滚动。
-            for (int i = 0; i < members.size(); i++) { // 在本帧重新核验所有提交和转交资格。
-                AvatarRail b = members.get(i); // 仅检查当前列表的活绑定。
-                b.placed = b.keepRelay = false; // 不沿用旧帧位置和热区权限。
-            }
+            if (members.isEmpty()) return true; // 末行移除后的在途观察器快照不应操作旧列表。
             boolean complete = false; // 一旦中断不能保留未提交完的位移和代理。
             try { // 特殊宿主布局不能阻断聊天页面。
-                arrange(); // 统一读取物理行序、气泡边界和视口裁剪。
+                holding = retainExit(); // 先核对退场资格，再决定能否清空上一帧的提交标志。
+                if (holding) { // 窗口过渡不能把已对齐的头像闪回行首。
+                    cancelGestures(); // 预绘制先于回收时也禁止退出期间继续触发延迟长按。
+                } else { // 首帧、重绑、返回和正常滚动均以最新几何为准。
+                    unsettled = true; // 视口暂不可用时也有有限补帧机会。
+                    for (int i = 0; i < members.size(); i++) { // 在本帧重新核验所有提交和转交资格。
+                        AvatarRail b = members.get(i); // 仅检查当前列表的活绑定。
+                        b.placed = b.keepRelay = false; // 不沿用旧帧位置和热区权限。
+                    }
+                    arrange(); // 统一读取物理行序、气泡边界和视口裁剪。
+                }
                 complete = true; // 正常早退也要在帧尾撤下未使用的行。
             } catch (RuntimeException | LinkageError error) { // 瞬态异常不能永久关闭整个列表。
                 report(4, "头像：当前布局无法核验，已回退原生显示，后续布局将重新检查。"); // 不输出异常或会话数据。
             } finally { // 每轮释放临时索引和失效位置。
                 index.clear(); // 不跨帧保留已离屏的子项。
+                committed = false; // 空列表、异常和无有效提交的早退都不能产生新的退场快照。
                 for (int i = 0; i < members.size(); i++) { // 只撤销本帧没有通过核验的绑定。
                     AvatarRail b = members.get(i); // 不触碰宿主其他控件。
                     if (!complete || !b.placed) b.reset(); // 重排、隐藏或归属变化时立即归还原生状态。
+                    else committed = true; // 至少一行已安全提交才允许下一帧保留位置。
                 }
+                if (!complete) holding = false; // 异常回退不能冻结下一次交互。
+                if (holding || (pass > 0 && complete && !unsettled)) cancelRetry(); // 退场或补查后已稳定就停止自发刷新。
+                else if (!complete || unsettled) schedule(); // 早退或异步未完成只消耗当前绑定的剩余预算。
             }
             return true; // 不阻塞宿主绘制。
         }

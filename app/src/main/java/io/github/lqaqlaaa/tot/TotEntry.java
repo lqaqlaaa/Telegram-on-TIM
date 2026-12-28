@@ -9,7 +9,6 @@ import java.lang.reflect.Method; // 只匹配已确认的两个绘制接口，�
 import java.util.concurrent.atomic.AtomicBoolean; // 防止重复上下文初始化导致多次注册。
 import de.robv.android.xposed.IXposedHookLoadPackage; // 使用兼容传统模块的包加载契约。
 import de.robv.android.xposed.XC_MethodHook; // 在原应用完成初始化后才处理界面。
-import de.robv.android.xposed.XSharedPreferences; // 只读访问本模块的共享外观开关。
 import de.robv.android.xposed.XposedBridge; // 向框架注册收发绘制回调并输出分项诊断。
 import de.robv.android.xposed.XposedHelpers; // 精确定位目标进程的应用初始化时点。
 import de.robv.android.xposed.callbacks.XC_LoadPackage; // 从框架取得本次加载的包名及进程名。
@@ -21,21 +20,12 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam target) { // 先过滤作用域，避免在其他应用中读取偏好。
         if (!TotConfig.isTarget(target.packageName, target.processName)) return; // 直接放行其他包和 TIM 辅助进程。
         if (!started.compareAndSet(false, true)) return; // 拦住同进程内重复发出的加载通知。
-        try { // 隔离偏好读取与框架初始化失败，不阻止 TIM 启动。
-            XSharedPreferences prefs = new XSharedPreferences(TotConfig.MODULE, TotConfig.PREFS); // 由框架定位外观配置，不拼装设备目录。
-            if (!prefs.contains(TotConfig.ENABLED)) { // 首次安装未设置和共享偏好不可读时均保持关闭。
-                log("未读到开关：请在 TOT 中设置经典气泡，再完全重启 TIM。"); // 指明用户可采取的动作。
-                return; // 无明确授权时不注册界面回调。
-            }
-            if (!prefs.getBoolean(TotConfig.ENABLED, false)) { // 仅显式开启时生效。
-                log("经典气泡已关闭，沿用 TIM 外观。"); // 将主动关闭与加载失败区分开。
-                return; // 关闭后不参与宿主绘制。
-            }
+        try { // 隔离框架初始化失败，不阻止 TIM 启动。
             XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class, new XC_MethodHook() { // 在当前进程等待实际宿主上下文。
                 @Override // 使用后置事件，不干预应用的原始初始化过程。
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable { // 取得已绑定的上下文并一次性安装适配器。
                     if (param.hasThrowable()) return; // 透传原有的初始化失败。
-                    Context app = (Context) param.args[0]; // 取 attach 的上下文，不保存 Activity 引用。
+                    if (!(param.thisObject instanceof Application app)) return; // 只在已完成 attach 的宿主 Application 注册生命周期。
                     if (!target.packageName.equals(app.getPackageName())) return; // 不为同一进程中的其他包装配界面。
                     if (!attached.compareAndSet(false, true)) return; // 避免多个 Application 对象重复安装。
                     try { // 局部处理目标版本不符、绘制接口改变或框架不兼容。
@@ -46,7 +36,7 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
                 }
                 private final AtomicBoolean attached = new AtomicBoolean(); // 本次启动的安装闸门与包加载闸门分离。
             });
-            log("经典气泡已开启，等待 TIM 初始化。"); // 尚未匹配到绘制接口，不提前报告已应用。
+            log("已加载 TOT，等待 TIM 初始化后读取外观。"); // 尚未匹配到绘制接口，不提前报告已应用。
         } catch (NoSuchMethodError error) { // 先捕获缺失方法，再由下方 LinkageError 处理其余链接问题。
             log("当前系统缺少所需的应用初始化接口。"); // 不尝试更广泛的接口替代。
         } catch (RuntimeException | LinkageError | XposedHelpers.ClassNotFoundError error) { // 配置或初始化接口不可用时不中断启动。
@@ -54,7 +44,7 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         }
     }
 
-    private static void install(Context app) throws Exception { // 校验安装版本后再解析 UI 工厂。
+    private static void install(Application app) throws Exception { // 校验安装版本后再解析 UI 工厂。
         PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(), 0); // 仅查询宿主自己的版本，不枚举已安装应用。
         long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode; // 旧系统不调用尚不存在的长版本 API。
         if (!TotConfig.supported(info.versionName, code)) { // 防止同名但不同构建误套接口。
@@ -63,6 +53,17 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         }
         ClassLoader loader = app.getClassLoader(); // 通过宿主的类加载器解析绘制参数。
         HostPalette.install(loader); // 先解析 TIM 自己的主题开关，确保工厂和正文使用同一信号。
+        Appearance.load(app); // 在主进程读取一次外观，聊天列表只使用内存快照。
+        try { // 入口注册与聊天开关无关，否则关闭后无法再开启。
+            SettingsHook.install(app); // 仅在受支持的 TIM 内插入外观入口，不启动外部 Activity。
+        } catch (Exception | LinkageError failure) { // 无法装配入口时不接管聊天，防止设置失联后无法关闭。
+            log("TIM 设置入口注册失败，保留原生聊天：" + failure.getClass().getSimpleName()); // 仅说明失败阶段和类别。
+            return; // 不继续安装可能无法配置的聊天样式。
+        }
+        if (!Appearance.current().enabled) { // 关闭状态仍允许进入设置。
+            log("聊天外观已关闭，可到 TIM 设置开启 TOT 并完全重启 TIM。"); // 明确说明下一步，不误报加载失败。
+            return; // 保留原生聊天布局。
+        }
         Class<?> owner = loader.loadClass("com.tencent.mobileqq.aio.utils.ai"); // 仅匹配本版已核实的气泡图形工厂。
         Class<?> style = loader.loadClass("com.tencent.mobileqq.aio.msglist.holder.skin.TimBubbleStyle"); // 校验样式类型，不读取消息数据。
         try { // 普通文字绑定与工厂分开安装，某个入口不可用时仍保留另一条路径。

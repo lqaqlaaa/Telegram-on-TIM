@@ -43,4 +43,18 @@ final class AvatarBounds { // 所有坐标都相对列表，区间包含上边�
         if (rowTop > cursor || rowBottom <= cursor || end <= cursor) return cursor; // 空行、间隙和已覆盖的行都不能虚增可点击面积。
         return Math.min(end, rowBottom); // 本行最多负责到头像可见底边，剩余部分由下一行接力。
     }
+
+    static int retryDelay(int pass) { // 只给一次挂接或重绑提供有限的补帧机会，不用滚动唤醒，也不常驻轮询。
+        return switch (pass) { // 参数只统计实际执行过的补帧，不随宿主自己的绘制次数增长。
+            case 0 -> 0; // 先赶上紧邻的动画帧，补查晚于本帧预绘制的绑定。
+            case 1 -> 48; // 头像尚未就绪时让出几帧，等待原生组件装配。
+            case 2 -> 120; // 再核对进场动画和二次布局后的真实尺寸。
+            case 3 -> 280; // 最后一次覆盖较慢的入场过渡，之后只响应真实绘制。
+            default -> -1; // 用负值明确终止，不能把耗尽预算误当成立即重试。
+        };
+    }
+
+    static boolean keepExit(boolean committed, boolean finishing, boolean lostFocus, boolean transitioning) { // 只有已验证过的旧画面才可能用于退场，真实解绑优先。
+        return committed && (finishing || (lostFocus && transitioning)); // 首次入窗未获焦、单独弹窗失焦和普通滚动都必须照常计算。
+    }
 }

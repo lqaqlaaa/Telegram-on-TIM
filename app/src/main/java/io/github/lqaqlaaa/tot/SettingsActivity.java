@@ -1,233 +1,318 @@
-package io.github.lqaqlaaa.tot; // 让设置页直接使用同包的配置契约和气泡主题。
+package io.github.lqaqlaaa.tot; // 仅供同包的 TIM 设置入口调用。
 
-import android.app.Activity; // 使用系统 Activity 承载独立设置页。
-import android.content.Context; // 引用框架支持的跨进程可读模式。
-import android.content.SharedPreferences; // 只通过偏好接口存取气泡开关。
-import android.content.res.ColorStateList; // 按开关状态选择控件颜色。
-import android.content.res.Configuration; // 读取系统当前的深浅色配置。
-import android.graphics.Color; // 根据气泡亮度确定预览文字的对比色。
-import android.graphics.Insets; // 保存新系统返回的四边安全距离。
-import android.graphics.Typeface; // 使用系统粗体区分标题和正文。
-import android.graphics.drawable.GradientDrawable; // 为设置页卡片绘制纯色圆角背景，气泡单独使用共享绘制器。
-import android.os.Build; // 按系统版本选择窗口边距接口。
-import android.os.Bundle; // 接收系统重建页面时提供的状态。
-import android.view.Gravity; // 在固定从左到右的预览中将接收气泡靠左、发送气泡靠右。
-import android.view.View; // 设置旧版系统栏和状态文字的无障碍属性。
-import android.view.ViewGroup; // 引用自适应宽高常量。
-import android.view.Window; // 设置当前页面的系统栏外观。
-import android.view.WindowInsets; // 获取系统栏和屏幕缺口的占用范围。
-import android.view.WindowInsetsController; // 调整新系统的状态栏和导航栏图标明暗。
-import android.widget.LinearLayout; // 纵向排列预览、设置和帮助信息。
-import android.widget.ScrollView; // 允许小屏幕或大字号下滚动到全部内容。
-import android.widget.Switch; // 提供原生滑动与无障碍开关。
-import android.widget.TextView; // 显示随用户字号缩放的文字。
-import java.util.concurrent.Executor; // 将偏好读取和提交移出界面线程。
-import java.util.concurrent.Executors; // 创建跨页面重建保持顺序的单线程队列。
+import android.app.Activity; // 借用宿主的窗口令牌，不再注册模块页面。
+import android.app.AlertDialog; // 用原生对话框固定底部操作栏。
+import android.content.Context; // 让控件统一使用面板主题。
+import android.graphics.Color; // 设置标题颜色并解析校验过的六位色值。
+import android.graphics.Typeface; // 区分标题与普通文字。
+import android.graphics.drawable.GradientDrawable; // 绘制预览区及媒体示意块的纯色圆角底。
+import android.os.Build; // 限定系统自动深色开关的可用版本。
+import android.os.Handler; // 将保存结果送回主线程。
+import android.os.Looper; // 识别宿主界面线程。
+import android.text.Editable; // 接收输入后的完整字段值。
+import android.text.InputType; // 区分颜色键盘与尺寸键盘。
+import android.text.TextWatcher; // 键入、粘贴和清空都刷新草稿。
+import android.view.Gravity; // 固定收发方向和媒体示例的对齐方式。
+import android.view.View; // 管理控件状态与宿主窗口的分离事件。
+import android.view.WindowManager; // 处理打开面板时窗口令牌刚失效的情况。
+import android.widget.AdapterView; // 监听主题与时间选项。
+import android.widget.ArrayAdapter; // 用系统布局展示有序选项。
+import android.widget.EditText; // 接收颜色和尺寸并定位校验错误。
+import android.widget.LinearLayout; // 从上至下排列设置与预览。
+import android.widget.ScrollView; // 让小屏或大字号下的末项仍可到达。
+import android.widget.Spinner; // 按配置编号展示单选项。
+import android.widget.Switch; // 提供总开关的原生交互。
+import android.widget.TextView; // 展示标签、说明及本地示例。
+import android.widget.Toast; // 只通知仍停留在当前面板的用户。
+import java.lang.ref.WeakReference; // 不让排队的任务持有窗口或控件树。
+import java.util.Locale; // 用固定区域回显十六进制颜色。
+import java.util.concurrent.Executor; // 串行执行同步提交。
+import java.util.concurrent.Executors; // 避免重开面板时并发写入互相覆盖。
 
-@SuppressWarnings("deprecation") // 保留旧版系统栏接口及 LSPosed 所需的公开读取模式。
-public final class SettingsActivity extends Activity { // 只管理模块本地配置，不访问 TIM 的消息或运行状态。
-    private static final Executor IO = Executors.newSingleThreadExecutor(); // 串行读写，避免旋转后新页面抢在旧提交之前读取。
-    private static final String UNCERTAIN = "无法确认写入，开关已禁用。请检查存储空间并重启本设置应用。"; // 提交失败时不把内存值冒充已保存值。
-    private static boolean uncertainWrite; // 仅在队列中访问；提交失败后隔离本进程可能已经改变的偏好缓存。
-    private boolean night; // 让页面和示例气泡共用当前夜间模式。
-    private float density; // 按当前屏幕密度换算尺寸和主题圆角。
-    private int accent; // 复用能够在当前底色上辨认的蓝色。
-    private int ink; // 保存适合当前卡片背景的正文颜色。
-    private Switch toggle; // 保存唯一的气泡配置入口。
-    private TextView status; // 显示读取、保存和不可用原因。
-    private boolean confirmed; // 保存本页最近一次确认的值，失败时撤回尚未确认的滑动。
+final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedListener, View.OnAttachStateChangeListener { // 每个对话框独立持有一份草稿。
+    private static final Executor IO = Executors.newSingleThreadExecutor(); // 队列只接收不可变配置和界面弱引用。
+    private static final String[] TIMES = {"21:08", "21:08:05", "9:08 PM", "9:08:05 PM", ""}; // 同一示例时刻对应五种格式，末项隐藏时间。
+    private static final String EFFECT = "更改总开关后请重启 TIM；其余设置保存后重新进入会话生效。"; // 区分两种生效时机。
+    private final Activity host; // 生命周期只跟随当前 TIM 设置页。
+    private final AlertDialog dialog; // 校验和提交时保留当前面板。
+    private final Context context; // 统一采用原生日夜对话框样式。
+    private final boolean night; // 缓存本次打开时的 TIM 深浅色。
+    private final int accent; // 使用经典蓝区分分区标签。
+    private final LinearLayout body; // 保存可滚动的表单根布局。
+    private final Switch enabled; // 总开关关闭时也允许编辑下一次启用的配置。
+    private final Spinner theme, clock; // 选项下标直接对应主题与时间编号。
+    private final EditText incoming, outgoing, radius, size; // 收发颜色、圆角和统一长边各自独立编辑。
+    private final TextView caption; // 说明预览是否有效，不把草稿当作已保存设置。
+    private final LinearLayout preview; // 只绘制本地示例，不使用真实消息。
+    private boolean binding = true; // 批量回显结束前不读取半成品。
+    private boolean saving; // 阻止重复提交以及回显覆盖后续编辑。
 
-    @Override // 在系统创建或重建页面时重新计算尺寸和配色。
-    protected void onCreate(Bundle state) { // 由系统启动独立的模块设置页。
-        super.onCreate(state); // 完成原生窗口初始化。
-        density = getResources().getDisplayMetrics().density; // 只将布局尺寸转换为像素，字体仍使用系统缩放。
-        night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES; // 提取夜间模式位，排除其他界面标记。
-        accent = night ? 0xff87caff : 0xff146da7; // 深色背景使用更亮的蓝色。
-        ink = night ? 0xffedf3fa : 0xff192f41; // 分别采用浅色和深色正文。
-        int base = night ? 0xff101a24 : 0xfff1f5f9; // 为滚动区和系统栏选用同一底色。
-        int surface = night ? 0xff1d2c3b : Color.WHITE; // 以轻微明度差分隔设置卡片。
-        int muted = night ? 0xffbfd0df : 0xff506477; // 给解释文字保留足够对比度。
-        ScrollView page = new ScrollView(this); // 创建可滚动的全屏容器。
-        if (Build.VERSION.SDK_INT >= 29) { // 仅在 Android 10 及以上调用系统自动深色转换接口。
-            page.setForceDarkAllowed(false); // 本页已按日夜模式自绘，禁止系统再次转换页面及其子控件的颜色。
+    static void show(Activity host) { // 供 TIM 设置项的点击回调创建原生面板。
+        if (host == null) return; // 缺少窗口时不尝试使用应用上下文弹窗。
+        if (Looper.myLooper() != Looper.getMainLooper()) { // 非界面线程进入时先切回主线程。
+            host.runOnUiThread(() -> show(host)); // 真正显示前重新判定宿主状态。
+            return; // 防止在当前线程再创建一次。
         }
-        page.setBackgroundColor(base); // 让系统栏后方也呈现页面底色。
-        page.setFillViewport(true); // 内容较短时仍填满可见区域。
-        LinearLayout body = column(20); // 为页面四周保留独立于系统栏的留白。
-        page.addView(body, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT); // 允许正文按实际行数增长。
-        body.addView(text("Telegram on TIM", 15, accent, true)); // 标明模块名称。
-        body.addView(text("经典聊天气泡", 26, ink, true)); // 用主标题说明本页可修改的内容。
-
-        LinearLayout preview = card(body, night ? 0xff0e1621 : 0xffdce9dc); // 夜间用深蓝灰、日间用浅灰绿衬托收发气泡。
-        preview.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); // 只固定预览的布局方向，让两侧气泡始终与物理尾尖同向。
-        preview.addView(text("样式预览 · 示例对话", 14, accent, true)); // 明确对话为示例，不能当作实际启用证据。
-        bubble(preview, "到哪儿啦？", false, BubblePosition.SINGLE); // 以独立的接收短句展示左侧尾巴。
-        bubble(preview, "桥上。刚才停了一下，湖里的月亮比天上的还圆。", true, BubblePosition.HEAD); // 用可换行的长句开始右侧分组，首条向下连接且不带尾。
-        bubble(preview, "拍了张照片。", true, BubblePosition.MID); // 展示右侧中条上下相接的圆角。
-        bubble(preview, "你在哪边呀？", true, BubblePosition.TAIL); // 在发送组的最后一条展示右尾。
-        bubble(preview, "往左看，我在那棵挂着小灯的树下。", false, BubblePosition.HEAD); // 换到左侧另起一组，展示接收长句的正文留白。
-        bubble(preview, "我在挥手。", false, BubblePosition.MID); // 展示左侧中条的紧凑间距和无尾轮廓。
-        bubble(preview, "看见了吗？", false, BubblePosition.TAIL); // 用左尾结束接收分组。
-        bubble(preview, "看到你了！", true, BubblePosition.SINGLE); // 以独立的发送短句展示完整右侧气泡。
-        TextView note = text("仅为示例，非 TIM 真机截图。日间若原发送气泡为深色，会改用深绿色以适配浅色文字。", 14, muted, false); // 说明预览与实际深色发送气泡的配色差异。
-        note.setPadding(0, dp(12), 0, 0); // 在说明与最后一条消息之间留出间距。
-        preview.addView(note); // 将兼容性说明放在预览卡内，避免被误认成对话。
-
-        LinearLayout controls = card(body, surface); // 将开关与操作结果放在同一张卡片。
-        toggle = new Switch(this); // 将整行文字与控件做成一个可点击目标。
-        toggle.setText("启用经典气泡"); // 为原生开关提供可朗读的名称。
-        toggle.setTextColor(ink); // 避免宿主主题为标签选错颜色。
-        toggle.setTextSize(17); // 单参数字号按 sp 缩放。
-        toggle.setSingleLine(false); // 允许在大字号或窄窗口下换行。
-        toggle.setMinHeight(dp(52)); // 保证触摸区域足够大且允许变高。
-        toggle.setSwitchPadding(dp(12)); // 分开标签与滑块。
-        toggle.setShowText(false); // 避免滑块内的文字挤占横向空间。
-        toggle.setThumbTintList(tint(accent, night ? 0xffbdcbd7 : Color.WHITE)); // 用蓝色滑块表示选中状态。
-        toggle.setTrackTintList(tint(night ? 0xff456b8a : 0xff9ccce9, night ? 0xff516170 : 0xffabbac5)); // 让滑轨与卡片保持可见边界。
-        controls.addView(toggle, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT); // 让整行宽度可触摸且高度自适应。
-        status = text("", 14, muted, false); // 为后台操作保留可换行的反馈区域。
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); // 让读屏服务在反馈改变时主动播报。
-        controls.addView(status); // 将结果放在开关正下方。
-        toggle.setOnCheckedChangeListener((button, checked) -> { // 同时响应点击、滑动和无障碍切换。
-            if (button.isEnabled()) { // 禁用时的程序回填不得再次触发保存。
-                request(checked); // 仅提交这次用户选择的布尔值。
-            }
-        });
-
-        LinearLayout help = card(body, surface); // 将操作方法与配置状态区分开。
-        help.addView(text("如何生效", 16, accent, true)); // 标明需要在模块外完成的操作。
-        help.addView(text("在 LSPosed 中启用模块并勾选 TIM。每次更改后，请完全退出并重启 TIM。本页无法确认实际显示效果。", 15, ink, false)); // 说明保存不等同于目标应用已读取。
-        help.addView(text("深浅色优先跟随 TIM。连续接收消息共用组尾头像，群昵称放在组首气泡上方。引用、图片、视频、多图和表情时间也由此开关控制。时间按本地时区显示，空间不足时会另起一行或保留原样。", 15, ink, false)); // 提示主题、群组位置及时间的适用边界。
-        help.addView(text("仅使用当前行的显示信息，不读取聊天正文或记录昵称、账号和消息时间。可在 LSPosed 日志中搜索 [TOT] 查看生效情况。", 15, ink, false)); // 说明运行诊断的用途与隐私边界。
-        TextView conflict = text("气泡模块冲突", 16, accent, true); // 为兼容性提示建立独立标题。
-        conflict.setPadding(0, dp(16), 0, 0); // 把兼容性提示与重启说明隔开。
-        help.addView(conflict); // 在同一滚动页内展示冲突标题。
-        help.addView(text("多个模块同时修改气泡可能互相覆盖。请关闭其他模块的气泡功能，再重启 TIM。", 15, ink, false)); // 提供避免重复覆盖的操作建议。
-        setContentView(page); // 将完整的原生控件树交给当前窗口。
-        fitWindow(page, base); // 在窗口内容就绪后适配系统栏和屏幕缺口。
-        request(null); // 首次进入只读取配置，不把默认值主动写入磁盘。
-    }
-
-    private void fitWindow(ScrollView page, int base) { // 分系统版本处理边距，避免重复叠加顶部高度。
-        Window window = getWindow(); // 只调整本设置页的系统栏。
-        window.setStatusBarColor(base); // 在支持设置状态栏颜色的版本上衔接页面背景。
-        window.setNavigationBarColor(base); // 在传统三键导航下衔接底部颜色。
-        if (Build.VERSION.SDK_INT < 30) { // Android 8 至 10 保持系统默认的非沉浸式窗口布局。
-            window.getDecorView().setSystemUiVisibility(night ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR); // 浅色底使用深色系统图标并清除延伸布局标记。
-            page.setFitsSystemWindows(true); // 由旧系统处理剩余安全边距，不再手动加一次。
-            return; // 防止旧设备执行 Android 11 新增的接口。
+        if (host.isFinishing() || host.isDestroyed()) return; // 不为退出中的页面创建窗口。
+        try { // 宿主可能在判活后失去窗口令牌。
+            new SettingsActivity(host).open(); // 面板实例不存入静态字段。
+        } catch (WindowManager.BadTokenException gone) { // 令牌已失效时放弃本次打开。
+            return; // 不重试旧窗口，也不影响 TIM 退出。
         }
-        window.setDecorFitsSystemWindows(false); // 对 Android 11 至 15 使用一致的边到边布局。
-        WindowInsetsController controller = window.getInsetsController(); // 获取现代系统栏外观控制器。
-        if (controller != null) { // 窗口暂未提供控制器时仍保留边距处理。
-            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS; // 只修改两类系统图标的明暗位。
-            controller.setSystemBarsAppearance(night ? 0 : mask, mask); // 让系统图标与当前底色形成对比。
+    }
+
+    private SettingsActivity(Activity host) { // 按宿主配色构建控件，不修改宿主主题。
+        this.host = host; // 保留本次窗口的所有者。
+        night = HostPalette.night(host); // 以 TIM 的主题而非系统设置为准。
+        accent = night ? 0xff83c6f6 : 0xff246da2; // 兼顾日夜背景上的标签对比度。
+        AlertDialog.Builder builder = new AlertDialog.Builder(host, night ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert); // 不依赖模块资源或宿主控件库。
+        context = builder.getContext(); // 下拉列表与编辑框使用同一套日夜配色。
+        ScrollView page = new ScrollView(context); // 内容超高时仅滚动表单，保留底部按钮。
+        if (Build.VERSION.SDK_INT >= 29) page.setForceDarkAllowed(false); // 显式选色不再由系统二次反转。
+        page.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS); // 样式字段不参与账号自动填充。
+        body = column(0); // 让顶部蓝条铺满内容宽度。
+        page.addView(body, -1, -2); // 唯一子布局铺满宽度并按内容增高。
+        body.setBackgroundColor(night ? 0xff17212b : Color.WHITE); // 使用经典不透明设置底色。
+        TextView title = label("Telegram on TIM", 20, Color.WHITE); // 标明当前设置归属。
+        title.setBackgroundColor(night ? 0xff242f3d : 0xff517da2); // 用经典蓝标题栏区分宿主设置。
+        title.setPadding(dp(18), dp(14), dp(18), dp(14)); // 为标题保留上下留白。
+        body.addView(title); // 将模块名置于首行。
+        enabled = new Switch(context); // 由系统提供点击、滑动及读屏状态。
+        enabled.setText("启用聊天外观"); // 标明总开关影响整个聊天样式。
+        enabled.setSwitchPadding(dp(12)); // 分开文字和滑块。
+        enabled.setMinHeight(dp(50)); // 提供整行触摸区域。
+        row(enabled); // 放在所有外观选项之前。
+        row(label(EFFECT, 14, night ? 0xffbacddd : 0xff526779)); // 首次打开即可看到生效条件。
+        theme = choices("气泡主题", "跟随 TIM 经典", "经典日间", "深色", "日间蓝"); // 下标依次对应主题零至三。
+        incoming = field("接收气泡颜色", "留空跟随主题，如 FFFFFF", false); // 空值与纯黑独立表示。
+        outgoing = field("发送气泡颜色", "留空跟随主题，如 D9FDD3", false); // 发送侧可独立恢复主题色。
+        radius = field("圆角半径（dp）", "0 至 24", true); // 零表示直角。
+        clock = choices("消息时间", "24 小时 · 21:08", "24 小时 · 21:08:05", "12 小时 · 9:08 PM", "12 小时 · 9:08:05 PM", "不显示"); // 与时间格式编号一一对应。
+        size = field("图片和表情统一长边（dp）", "0 保留原始，或 72 至 240", true); // 原始尺寸不等同于最小尺寸。
+        caption = section("样式预览"); // 在示例前提示草稿状态。
+        preview = column(10); // 预览四周保留聊天背景。
+        preview.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); // 物理左侧接收、右侧发送。
+        row(preview); // 将预览放在所有可编辑项之后。
+        body.setPadding(0, 0, 0, dp(16)); // 让预览与按钮栏保持间距。
+        dialog = builder.setView(page).setNegativeButton("关闭", null).setNeutralButton("默认", null).setPositiveButton("保存", null).create(); // 显示后接管默认和保存，避免自动关闭。
+        enabled.setOnCheckedChangeListener((button, checked) -> refresh()); // 关闭时仍保留样式示例并明确状态。
+        bind(Appearance.current()); // 进入时只回显当前配置，不写盘。
+    }
+
+    private void open() { // 展示成功后才挂接控件与窗口监听。
+        View decor = host.getWindow().getDecorView(); // 监听宿主设置页本身的退出。
+        dialog.setOnDismissListener(d -> decor.removeOnAttachStateChangeListener(this)); // 正常关闭后解除宿主对面板的引用。
+        dialog.show(); // 创建按钮并取得窗口令牌。
+        decor.addOnAttachStateChangeListener(this); // 旋转或退出导致窗口分离时主动收起对话框。
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> { // 恢复默认只编辑草稿。
+            bind(Appearance.defaults()); // 统一从配置契约读取全部默认值。
+            notice("已回填默认值，点击保存后写入。"); // 不声称已经持久化。
+        });
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> save()); // 校验失败不自动关闭面板。
+    }
+
+    private void bind(Appearance a) { // 打开、恢复默认及保存成功都走同一条回显路径。
+        binding = true; // 暂停逐字段刷新。
+        enabled.setChecked(a.enabled); // 回填总开关。
+        theme.setSelection(a.theme); // 回填主题编号。
+        clock.setSelection(a.clock); // 回填时间编号。
+        incoming.setText(hex(a.incoming)); // 默认颜色显示为空，纯黑显示六个零。
+        outgoing.setText(hex(a.outgoing)); // 独立还原发送侧颜色。
+        radius.setText(Integer.toString(a.radius)); // 以整数 dp 回显半径。
+        size.setText(Integer.toString(a.size)); // 保留原始尺寸对应的零值。
+        binding = false; // 允许后续手工输入触发预览。
+        refresh(); // 使用完整的表单更新示例。
+    }
+
+    private static String hex(int color) { // 区分透明哨兵与不透明黑色。
+        return color == 0 ? "" : String.format(Locale.ROOT, "%06X", color & 0xffffff); // 去掉固定的不透明通道，补齐六位。
+    }
+
+    private static String input(EditText field) { // 统一处理粘贴到各字段的文本。
+        return field.getText().toString().trim(); // 只移除首尾空白，不截断多余位数。
+    }
+
+    private static int rgb(String value) { // 仅接收已验证的可选井号和六位颜色。
+        return value.isEmpty() ? 0 : Color.parseColor(value.startsWith("#") ? value : "#" + value); // 六位色自动补全不透明通道。
+    }
+
+    private static int number(EditText field) { // 数值范围最多需要三位十进制数字。
+        String text = input(field); // 取当前完整值。
+        return text.matches("[0-9]{1,3}") ? Integer.parseInt(text) : -1; // 长串、负号和空值不会触发越界解析。
+    }
+
+    private Appearance draft(boolean report) { // 预览与保存共用相同的输入边界。
+        String left = input(incoming); // 读取接收色草稿。
+        String right = input(outgoing); // 读取发送色草稿。
+        int r = number(radius); // 解析整数半径。
+        int s = number(size); // 解析统一长边。
+        if (!left.isEmpty() && !left.matches("#?[0-9a-fA-F]{6}")) return error(incoming, "请输入六位十六进制颜色或留空", report); // 拒绝透明通道和简写。
+        if (!right.isEmpty() && !right.matches("#?[0-9a-fA-F]{6}")) return error(outgoing, "请输入六位十六进制颜色或留空", report); // 发送侧也不可用错误值覆盖原配置。
+        if (r < 0 || r > 24) return error(radius, "圆角须为 0 至 24 的整数", report); // 直角和最大半径均可选。
+        if (s != 0 && (s < 72 || s > 240)) return error(size, "长边须为 0 或 72 至 240 的整数", report); // 保留原始尺寸的特殊选项。
+        return new Appearance(enabled.isChecked(), theme.getSelectedItemPosition(), rgb(left), rgb(right), r, clock.getSelectedItemPosition(), s); // 一次冻结完整草稿，不修改全局配置。
+    }
+
+    private Appearance error(EditText field, String reason, boolean report) { // 只在主动保存时打断输入。
+        if (report) { // 键入一半时不抢焦点。
+            field.requestFocus(); // 滚动定位首个无效字段。
+            field.setError(reason); // 原生错误提示关联到对应输入框。
         }
-        page.setOnApplyWindowInsetsListener((view, insets) -> { // 横竖屏、导航方式或分屏改变时重新计算安全区。
-            Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()); // 取系统栏与缺口在各边的最大占用量。
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom); // 直接替换四边留白，避免重复回调累加边距。
-            return insets; // 不吞掉系统向子视图分发的原始信息。
+        return null; // 无效草稿不能进入预览或后台队列。
+    }
+
+    private void refresh() { // 根据草稿即时更新两侧气泡、时间及媒体大小示意。
+        if (binding) return; // 等待所有控件完成回填。
+        Appearance a = draft(false); // 不因临时空值弹出错误。
+        if (a == null) { // 不让旧示例被误解为当前输入的效果。
+            caption.setText("预览暂停，请检查颜色和尺寸"); // 提醒用户补全输入。
+            preview.setVisibility(View.INVISIBLE); // 保留预览占位，避免编辑时滚动突跳。
+            return; // 不绘制未经校验的颜色和尺寸。
+        }
+        caption.setText(a.enabled ? "样式预览 · 示例对话" : "样式预览 · 总开关已关闭"); // 预览不代表已经启用。
+        preview.setVisibility(View.VISIBLE); // 合法输入恢复显示。
+        preview.removeAllViews(); // 仅替换本地示例，不累加旧视图。
+        boolean dark = a.theme == 2 || (a.theme == 0 && night); // 只有跟随模式使用当前宿主昼夜。
+        preview.setBackground(rounded(dark ? 0xff0e1621 : a.theme == 3 ? 0xffc8ddec : 0xffdbe7d3)); // 聊天衬底随所选主题切换。
+        bubble(a, false, "到哪儿啦？"); // 左侧显示接收气泡。
+        bubble(a, true, "桥上。看到你啦！"); // 右侧显示发送气泡。
+        TextView media = label(a.size == 0 ? "图片和表情 · 原始" : "长边 " + a.size + " dp", 12, Color.WHITE); // 标明尺寸示意，不访问真实媒体。
+        int side = dp(a.size == 0 ? 120 : a.size); // 原始模式用示意宽度，不改变实际配置。
+        media.setWidth(side); // 长边随输入变化，受预览可用宽度约束。
+        media.setMinHeight(side / 2); // 以横向缩略图示意等比变化。
+        media.setGravity(Gravity.CENTER); // 将尺寸说明置于色块中央。
+        media.setBackground(rounded(0xff426884)); // 用不透明蓝灰色示意媒体范围。
+        sample(media, false); // 图片与表情使用同一长边示例。
+    }
+
+    private void bubble(Appearance a, boolean sent, String text) { // 复用经典气泡外形与实际配色契约。
+        int fill = a.fill(sent, night); // 由草稿统一处理主题和自定义颜色优先级。
+        String time = TIMES[a.clock]; // 隐藏模式不附加空格或占位符。
+        TextView line = label(time.isEmpty() ? text : text + "  " + time, 14, HostPalette.ink(fill)); // 选择与底色对比的示例文字。
+        if (a.radius == 0) line.setBackgroundColor(fill); // 直角使用实心矩形，避免旧轮廓半径为零时为空。
+        else line.setBackground(ClassicBubble.create(sent, fill, dp(a.radius), BubblePosition.SINGLE)); // 按收发方向显示有尾单条气泡。
+        int tail = dp(a.radius) / 2; // 针对较大的圆角留出尾侧空间。
+        line.setPadding(dp(12) + (sent ? 0 : tail), dp(9), dp(12) + (sent ? tail : 0), dp(9)); // 左右镜像保护正文。
+        sample(line, sent); // 按消息方向贴边。
+    }
+
+    private void sample(TextView view, boolean sent) { // 保持预览各行宽高自适应。
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2); // 随示例文字和可用空间换行。
+        params.gravity = sent ? Gravity.END : Gravity.START; // 接收在左、发送在右。
+        params.topMargin = dp(6); // 分开相邻示例。
+        preview.addView(view, params); // 仅添加到本面板的预览区。
+    }
+
+    private void save() { // 主线程完成校验和快照，后台只执行同步写入。
+        if (saving) return; // 连续点击不重复入队。
+        Appearance value = draft(true); // 保存前定位第一个错误字段。
+        if (value == null) return; // 失败不更改任何配置。
+        busy(true); // 冻结本次草稿，避免旧回执覆盖新输入。
+        WeakReference<SettingsActivity> target = new WeakReference<>(this); // 回调不强持面板。
+        WeakReference<Activity> owner = new WeakReference<>(host); // 排队时不延长宿主生命周期。
+        IO.execute(() -> { // 仅捕获两份弱引用及不可变值。
+            boolean ok = commit(owner.get(), value); // 在工作线程等待真实保存结果。
+            new Handler(Looper.getMainLooper()).post(() -> { // 控件更新只回到主线程执行。
+                SettingsActivity panel = target.get(); // 到交付时才取面板。
+                if (panel == null || !panel.dialog.isShowing() || panel.host.isFinishing() || panel.host.isDestroyed()) return; // 已关闭或重建的窗口不接收通知。
+                panel.busy(false); // 成功和失败均恢复操作能力。
+                if (ok) panel.bind(value); // 仅回显获确认的快照，失败保留原输入供重试。
+                panel.notice(ok ? "已保存。" + EFFECT : "保存失败，请检查存储空间后重试。"); // 不把写盘结果说成会话已刷新。
+            });
         });
-        page.requestApplyInsets(); // 请求当前窗口首次分发安全区。
     }
 
-    private void request(Boolean target) { // 空值表示读取，非空值表示用户要求保存的开关状态。
-        toggle.setEnabled(false); // 检查或写入期间禁止连续切换以及程序回填引发的提交。
-        status.setText(target == null ? "正在检查共享配置…" : "正在保存配置…"); // 在磁盘返回前只显示进行中的动作。
-        IO.execute(() -> { // 将可能等待磁盘的首次读取和同步提交全部放在后台。
-            if (uncertainWrite) { // 提交失败可能只改变进程缓存，重建页面时不能把缓存当作落盘结果。
-                deliver(null, UNCERTAIN); // 保持开关禁用并提示如何重新检查。
-                return; // 不再读取可能失真的缓存。
-            }
-            try { // 框架未提供共享模式或偏好内容异常时都应停止设置。
-                SharedPreferences prefs = getApplicationContext().getSharedPreferences(TotConfig.PREFS, Context.MODE_WORLD_READABLE); // 每次都请求 LSPosed 可读模式，禁止回退为私有配置。
-                if (target == null) { // 首次读取不创建多余的偏好键。
-                    deliver(prefs.getBoolean(TotConfig.ENABLED, false), "本地配置："); // 缺少唯一开关键时保持默认关闭。
-                    return; // 不让加载操作进入提交分支。
-                }
-                uncertainWrite = true; // 在编辑开始前标记未确认状态，覆盖提交中抛出异常的情况。
-                if (!prefs.edit().putBoolean(TotConfig.ENABLED, target).commit()) { // 在后台取得真实写入结果，只修改约定的布尔键。
-                    deliver(null, UNCERTAIN); // 磁盘未确认时回退界面并禁用开关。
-                    return; // 不发布保存成功的提示。
-                }
-                uncertainWrite = false; // 仅在提交成功后允许后续页面信任本进程缓存。
-                deliver(target, "配置已保存："); // 只确认配置保存，不推断 TIM 是否读取。
-            } catch (SecurityException denied) { // Android 拒绝公开读取模式时不尝试降低访问要求。
-                deliver(null, "共享配置不可用，开关已禁用。请确认 LSPosed 已启用本模块，并重启本设置应用。"); // 给出缺少框架支持时的恢复方法。
-            } catch (RuntimeException invalid) { // 捕获偏好类型不一致或框架读写异常。
-                deliver(null, uncertainWrite ? UNCERTAIN : "无法读取共享配置，开关已禁用。请检查 LSPosed 模块状态和配置。"); // 区分提交未确认与普通读取失败。
-            }
-        });
+    private static boolean commit(Activity host, Appearance value) { // 静态方法只在提交期间借用宿主。
+        if (host == null) return false; // 窗口已回收时不再启动写入。
+        try { // 将存储异常隔离在工作线程内。
+            return value.save(host); // 同步布尔值是唯一成功依据。
+        } catch (RuntimeException failed) { // 宿主偏好不可用时仍需解除忙碌状态。
+            return false; // 不向界面泄露异常细节或偏好内容。
+        }
     }
 
-    private void deliver(Boolean value, String message) { // 空值表示操作失败，禁止通过失败回调启用控件。
-        runOnUiThread(() -> { // 所有视图状态只在界面线程修改。
-            if (isFinishing() || isDestroyed()) { // 旋转或退出后不再更新旧页面。
-                return; // 新页面会通过同一队列读取最终状态。
-            }
-            if (value != null) { // 只有成功读取或保存的状态才可用于回填。
-                confirmed = value; // 记住最后一次得到确认的开关值。
-            }
-            toggle.setChecked(confirmed); // 在禁用状态下回填，失败时撤销未确认的操作。
-            toggle.setEnabled(value != null); // 共享模式不可用或保存失败时保持禁用。
-            status.setText(value == null ? message : message + (confirmed ? "开启。" : "关闭。") + "更改后请重启 TIM。"); // 显示操作原因或已确认的配置值，不声称已生效。
-        });
+    private void busy(boolean active) { // 保存时暂时锁住表单，仍允许关闭对话框。
+        saving = active; // 记住是否已有提交在途。
+        for (View view : new View[]{enabled, theme, incoming, outgoing, radius, clock, size, dialog.getButton(AlertDialog.BUTTON_NEUTRAL), dialog.getButton(AlertDialog.BUTTON_POSITIVE)}) { // 覆盖全部能改变草稿的入口。
+            view.setEnabled(!active); // 恢复编辑后可再次校验或提交。
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setText(active ? "保存中" : "保存"); // 让等待状态可见。
     }
 
-    private void bubble(LinearLayout parent, String sample, boolean outgoing, BubblePosition position) { // 用示例指定的收发方向和分组位置绘制一条本地消息。
-        int fill = BubbleTheme.color(outgoing, night); // 按收发方向与当前深浅色获取气泡底色。
-        TextView line = text(sample, 16, Color.luminance(fill) > 0.179f ? Color.BLACK : Color.WHITE, false); // 依据相对亮度选取对比度较高的黑色或白色文字。
-        float radius = BubbleTheme.radiusPx(density); // 将主题圆角按预览屏幕密度换算为像素。
-        line.setBackground(ClassicBubble.create(outgoing, fill, radius, position)); // 按方向和组内位置绘制圆角，仅单条和组末带尾。
-        int vertical = BubblePosition.verticalPx(density); // 上下内距共用同一个像素值，给多行正文留出空间。
-        line.setPadding(BubblePosition.leftPx(outgoing, density), vertical, BubblePosition.rightPx(outgoing, density), vertical); // 按物理左右留出尾侧空间，使同组无尾行的正文也与末条对齐。
-        LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); // 气泡随文字宽高变化，不限制行数。
-        row.gravity = outgoing ? Gravity.END : Gravity.START; // 预览固定从左到右，因此发送贴右、接收贴左，不随系统语言翻转。
-        row.topMargin = dp(position.joinTop() ? 2 : 10); // 中条和末条与上一条只隔 2 dp，组首和单条前保留 10 dp。
-        row.setMarginStart(outgoing ? dp(24) : 0); // 发送消息较长时仍给另一侧留白。
-        row.setMarginEnd(outgoing ? 0 : dp(24)); // 接收消息换行后仍能辨认方向。
-        parent.addView(line, row); // 将示例加入聊天预览，不访问真实会话。
+    private void notice(String message) { // 只发送当前操作的短暂反馈。
+        Toast.makeText(host.getApplicationContext(), message, Toast.LENGTH_LONG).show(); // 提示不持有已退出的 Activity。
     }
 
-    private LinearLayout card(LinearLayout parent, int fill) { // 统一各功能区的圆角、留白和宽度。
-        LinearLayout box = column(16); // 在卡片内按内容高度纵向排列控件。
-        box.setBackground(rounded(fill, dp(18))); // 设置独立于聊天气泡的卡片外观。
-        LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT); // 占满可用宽度并适应字体高度。
-        row.topMargin = dp(16); // 在卡片之间保留固定间距。
-        parent.addView(box, row); // 将卡片插入正文滚动区域。
-        return box; // 交给调用方填入对应内容。
+    private EditText field(String title, String hint, boolean numeric) { // 统一颜色和尺寸输入控件。
+        EditText edit = new EditText(context); // 保留原生编辑、粘贴和错误提示。
+        edit.setId(View.generateViewId()); // 为读屏标签建立独立目标。
+        section(title).setLabelFor(edit.getId()); // 字段已有值时仍保留可读名称。
+        edit.setSingleLine(true); // 一个字段只接收一个值。
+        edit.setInputType(numeric ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS); // 保留负号供校验拒绝，不把负数悄悄变成正数。
+        edit.setHint(hint); // 说明字段格式与默认行为。
+        edit.addTextChangedListener(this); // 输入后刷新草稿而不写盘。
+        row(edit); // 编辑区占满可用行宽。
+        return edit; // 供回填和校验定位。
     }
 
-    private LinearLayout column(int spacing) { // 创建带等距留白的纵向容器。
-        LinearLayout layout = new LinearLayout(this); // 使用当前 Activity 的窗口主题。
-        layout.setOrientation(LinearLayout.VERTICAL); // 子控件从上到下排列。
-        int pad = dp(spacing); // 只换算一次四边共用的距离。
-        layout.setPadding(pad, pad, pad, pad); // 让内容远离容器边缘。
-        return layout; // 返回可继续添加内容的布局。
+    private Spinner choices(String title, String... values) { // 构建固定顺序的原生单选列表。
+        Spinner spinner = new Spinner(context); // 跟随面板的日夜主题。
+        spinner.setId(View.generateViewId()); // 避免与兄弟控件标签混淆。
+        section(title).setLabelFor(spinner.getId()); // 让读屏可辨主题与时间。
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_item, values); // 用系统布局显示当前值。
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); // 弹出时显示原生单选条目。
+        spinner.setAdapter(adapter); // 固定下标与配置枚举的对应关系。
+        spinner.setMinimumHeight(dp(48)); // 保留足够大的点击区域。
+        spinner.setOnItemSelectedListener(this); // 选择改变后同步预览。
+        row(spinner); // 在字段名下方展示当前值。
+        return spinner; // 供回显和构造草稿读取。
     }
 
-    private TextView text(String content, int sp, int color, boolean bold) { // 建立可自动换行且遵循系统字号的文本视图。
-        TextView label = new TextView(this); // 使用原生文本控件保留系统字体支持。
-        label.setText(content); // 显示指定的标题、示例或说明。
-        label.setTextSize(sp); // 单参数接口使用 sp，保留大字号和新版非线性缩放。
-        label.setTextColor(color); // 应用当前背景对应的文字颜色。
-        label.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT); // 用系统字重区分标题和普通说明。
-        return label; // 允许调用方继续设置边距或背景。
+    private TextView section(String title) { // 为各分区生成一致的蓝色标签。
+        TextView text = label(title, 15, accent); // 与普通说明区分。
+        text.setPadding(0, dp(14), 0, dp(2)); // 用留白分隔相邻字段。
+        row(text); // 插入当前表单末尾。
+        return text; // 返回标签以便关联输入框。
     }
 
-    private GradientDrawable rounded(int fill, float radius) { // 为每个视图单独创建圆角底图。
-        GradientDrawable shape = new GradientDrawable(); // 不共享会被其他视图修改的绘制状态。
-        shape.setColor(fill); // 直接采用指定的纯色背景。
-        shape.setCornerRadius(radius); // 按已经换算好的像素设置圆角。
-        return shape; // 返回可直接赋给视图的背景。
+    private void row(View child) { // 给标题栏以外的各行统一左右边距。
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2); // 行宽铺满，高度跟随系统字号。
+        params.setMargins(dp(18), 0, dp(18), 0); // 与顶部标题对齐。
+        body.addView(child, params); // 子控件不覆盖已有行。
     }
 
-    private ColorStateList tint(int on, int off) { // 为滑块和滑轨建立相同的状态匹配顺序。
-        int[][] states = {{-android.R.attr.state_enabled}, {android.R.attr.state_checked}, {}}; // 优先识别禁用状态，再区分开启与关闭。
-        return new ColorStateList(states, new int[]{night ? 0xff627281 : 0xffbbc6d0, on, off}); // 只在可用时展示开关的正常配色。
+    private LinearLayout column(int pad) { // 构建表单或预览的纵向容器。
+        LinearLayout column = new LinearLayout(context); // 使用对话框的主题上下文。
+        column.setOrientation(LinearLayout.VERTICAL); // 自动按内容高度向下排列。
+        column.setPadding(dp(pad), dp(pad), dp(pad), dp(pad)); // 按指定密度无关尺寸留白。
+        return column; // 交回独立容器。
     }
 
-    private int dp(int value) { // 将布局使用的密度无关尺寸换算为像素。
-        return Math.round(value * density); // 四舍五入，减小非整数密度下的边距偏差。
+    private TextView label(String text, int sp, int color) { // 创建可换行的原生文字。
+        TextView view = new TextView(context); // 遵循系统字体。
+        view.setText(text); // 填入标签或本地示例。
+        view.setTextSize(sp); // 使用系统字号缩放。
+        view.setTextColor(color); // 设置对应底色下的文字颜色。
+        if (sp >= 15) view.setTypeface(Typeface.DEFAULT_BOLD); // 仅标题和分区标签加粗。
+        return view; // 交给调用方定位。
     }
+
+    private GradientDrawable rounded(int fill) { // 创建独立的纯色预览背景。
+        GradientDrawable shape = new GradientDrawable(); // 不复用其他视图的可变底图。
+        shape.setColor(fill); // 填充指定颜色。
+        shape.setCornerRadius(dp(10)); // 仅控制卡片外形，不覆盖气泡半径。
+        return shape; // 供媒体和对话预览使用。
+    }
+
+    private int dp(int value) { // 将布局和草稿中的 dp 转为当前屏幕像素。
+        return Math.round(value * context.getResources().getDisplayMetrics().density); // 避免低密度下直接截断。
+    }
+
+    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {} // 不保留编辑前的输入，只读最终草稿。
+    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {} // 等待编辑完成再统一刷新。
+    @Override public void afterTextChanged(Editable s) { refresh(); } // 每次编辑完成仅更新示例。
+    @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { refresh(); } // 切换主题或时间后更新示例。
+    @Override public void onNothingSelected(AdapterView<?> parent) {} // 固定的非空选项不在暂失选择时写入默认值。
+    @Override public void onViewAttachedToWindow(View view) {} // 仅观察原窗口分离，不自动重开对话框。
+    @Override public void onViewDetachedFromWindow(View view) { dialog.dismiss(); } // 宿主退出时不留下独立窗口。
 }
