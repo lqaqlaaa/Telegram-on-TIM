@@ -1,5 +1,6 @@
 package io.github.lqaqlaaa.tot; // 让只读历史桥与页面、状态及控制器使用同一份包内契约。
 
+import java.lang.reflect.Constructor; // 按归档中的完整参数顺序构造正常漫游请求。
 import java.lang.reflect.Field; // 检查宿主用于转换会话的公开单例字段。
 import java.lang.reflect.Method; // 保存精确匹配的宿主方法，不依赖猜测或枚举其他接口。
 import java.lang.reflect.Modifier; // 区分公开静态方法、公开实例方法和不可调用成员。
@@ -71,13 +72,18 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
         readHistory(result -> callback.accept(result == null || result.incomplete() ? null : result.rows())); // 部分成功对旧契约仍是失败，完整的空列表保留。
     }
 
-    @Override // 新契约分开表达已校验条目和首屏完整性。
-    public void readHistory(Consumer<ChatController.History> callback) { // 每次只读取本实例绑定的普通会话。
+    @Override // 兼容旧调用方；没有共享截止时刻时只交付原本可核实的本地结果。
+    public void readHistory(Consumer<ChatController.History> callback) { // 旧契约不能提供控制器已经消耗的时间预算。
+        readHistory(callback, 0L); // 零仅表示未提供共享截止时刻，不会作为宿主参数或延长等待。
+    }
+
+    public void readHistory(Consumer<ChatController.History> callback, long deadlineNanos) { // 主线传入控制器原始 System.nanoTime 截止值，避免 ABI 解析时间被重新计时。
         if (callback == null) return; // 忽略没有接收方的调用，不取消正在正常进行的读取。
         ReadAttempt attempt; // 当前尝试与之后可能重复发起的读取具有不同的对象标识。
         synchronized (readLock) { // 更换请求和清理旧消费者需要一起完成。
             if (active != null) retireLocked(active); // 旧回执即使仍被宿主持有，也不能再解码或交付。
             attempt = new ReadAttempt(callback); // 从接受本次读取开始计算单调时间预算。
+            attempt.deadlineNanos = deadlineNanos; // 保存主线原始截止时刻，零表示旧契约尚未协调而不启动漫游。
             active = attempt; // 先登记身份，再调用可能同步返回的宿主 API。
         }
         try { // 服务不可用或请求失败时只交付控制器规定的失败。
@@ -108,20 +114,147 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
         deliver(callback, ChatController.Delivery.REJECTED); // 无论请求内容和当前状态如何，发送始终明确拒绝。
     }
 
-    private void receive(ReadAttempt attempt, Object[] args) { // 一次宿主首屏回执只形成一个最终结果。
-        if (!claimFirst(attempt)) return; // 超时、旧轮次和重复回执在读取记录前即被拦截。
-        ChatController.History result = null; // 非成功或无法校验的回执与有效空批次分开。
-        try { // 校验失败或字段异常都保留控制器上一份已确认的数据。
-            if (sameBinding() && isCurrent(attempt) // 账号、会话和请求有效时才能检查回执数据。
-                    && args != null && args.length == 4 && Integer.valueOf(0).equals(args[0]) // 只接受原生首屏成功码，不读取错误文本。
-                    && args[3] instanceof Boolean incomplete && args[2] instanceof ArrayList<?> records) { // 首屏继续标志只表明不完整，缺少此标志不能报成功。
-                List<ChatState.Message> rows = decode(attempt, records); // 将当前会话的真实本地批次复制为独立只读列表。
-                result = new ChatController.History(rows, incomplete); // 续取未核实前保留首批，同时如实交付原生不完整标志。
-            }
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 不记录错误原文、账号、昵称或任何消息内容。
-            result = null; // 不把无法验证的批次当成成功或部分成功。
+    private Long roamAppId; // 仅由显式工厂在发布数据源前写入已经核实的导航 appid，缺值不能猜零。
+
+    static TimChatHistory create(ClassLoader loader, Object aioSession, Supplier<String> currentUid, long appid) throws ReflectiveOperationException { // 主线必须从真实导航提供 appid，不从账号或普通会话类型推导。
+        TimChatHistory source = create(loader, aioSession, currentUid); // 先沿用原有 ABI、会话和账号校验。
+        source.roamAppId = appid; // 在工厂返回前固定这份导航参数，读取过程中不再变更。
+        return source; // 只有同时使用共享截止时刻读取时才会启动漫游。
+    }
+
+    private static final class Deadlines { // 只提供一次性截止任务，不轮询宿主和消息。
+        static final java.util.concurrent.ScheduledThreadPoolExecutor TIMER = timer(); // 按需初始化一个模块专用的守护调度线程。
+
+        private static java.util.concurrent.ScheduledThreadPoolExecutor timer() { // 创建可清理已取消任务的有界线程数调度器。
+            java.util.concurrent.ScheduledThreadPoolExecutor timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1, task -> { // 所有请求共享一个调度线程，各轮独立取消自己的任务。
+                Thread thread = new Thread(task, "TOT-HistoryDeadline"); // 线程名称不携带账号、会话或消息标识。
+                thread.setDaemon(true); // 不因仅等待截止任务而保活进程。
+                return thread; // 交给标准调度器管理这一个线程。
+            }); // 此处尚未提交任务，不读取任何宿主数据。
+            timer.setRemoveOnCancelPolicy(true); // 新请求或正常回执取消后立即移除任务，释放其引用。
+            return timer; // 不提供循环调度或自动重试入口。
         }
-        finish(attempt, result); // 控制器还会在 UI 队列复核其页面和请求身份。
+    }
+
+    private void receive(ReadAttempt attempt, Object[] args) { // 首批先独立验证；只有不完整且参数齐备时才续取一次。
+        if (!claimFirst(attempt)) return; // 重复、旧轮次与超时回执不读取消息内容。
+        ChatController.History result = null; // 无法核验的首批仍是失败，不能伪装成空历史。
+        try { // 原有首批成功码、集合及继续标志均保持验证。
+            if (sameBinding() && isCurrent(attempt) && args != null && args.length == 4 // 两批均以同一账号、绑定和请求为前提。
+                    && Integer.valueOf(0).equals(args[0]) && args[3] instanceof Boolean incomplete // 不读取错误文本，不推测缺失标志。
+                    && args[2] instanceof ArrayList<?> records) { // 仅接收确切的原生记录列表。
+                result = new ChatController.History(decode(attempt, records), incomplete); // 先完成整批解码，不保留宿主可变列表。
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 首批损坏时不启动后续查询。
+            result = null; // 不向上游泄露宿主异常和消息字段。
+        }
+        if (result == null || !result.incomplete() || roamAppId == null || attempt.deadlineNanos == 0L) { // 缺少主线导航参数或共享截止值时沿用真实本地回执。
+            finish(attempt, result); // 不把尚未接线的旧调用方算成漫游已启用。
+            return; // 本轮不会再自动寻找其他会话或参数。
+        }
+        synchronized (readLock) { // 保存本地快照与新请求互斥，随后优先安装截止任务。
+            if (!isCurrentLocked(attempt)) return; // 已过期的本地快照不能重新激活请求。
+            attempt.local = result; // 只在当前尝试内保留已核实首批，退役时释放。
+        }
+        try { // ABI 不匹配、调度失败及宿主调用异常都应保留本地。
+            synchronized (readLock) { // 先安装单次兜底，避免后续反射耗时吞掉本地交付机会。
+                if (!isCurrentLocked(attempt)) return; // 本地快照保存后重发或超时则停止。
+                long now = System.nanoTime(); // 用同一时刻计算上下层两个剩余预算。
+                long remaining = Math.min(READ_WINDOW_NANOS - (now - attempt.started), attempt.deadlineNanos - now) - 250_000_000L; // 按更早的截止值预留 250 毫秒，不延长任一预算。
+                attempt.fallback = Deadlines.TIMER.schedule(() -> finishLocal(attempt), Math.max(0L, remaining), java.util.concurrent.TimeUnit.NANOSECONDS); // 截止前仅执行一次本地兜底，不重复查询。
+            }
+            if (!isCurrent(attempt)) return; // 零延时兜底可能已终结本轮，此时不再解析宿主类型。
+            RoamAbi roam = new RoamAbi(abi.callbackType.getClassLoader()); // 按归档逐项核验正常漫游接口，失败不猜替代重载。
+            Object listener = Proxy.newProxyInstance(roam.callback.getClassLoader(), new Class<?>[] {roam.callback}, (proxy, method, values) -> { // 不注册全局监听，只接收本轮请求结果。
+                if (roam.onResult.equals(method)) { // 仅处理精确匹配的四参数回调。
+                    receiveRoam(attempt, roam, values); // 状态、归属与合并均在本轮闸门之后检查。
+                    return null; // 原生回调无返回值。
+                }
+                if (method.getDeclaringClass() != Object.class) return null; // 不实现其他宿主行为。
+                return switch (method.getName()) { // 对象方法不格式化账号或消息。
+                    case "equals" -> values != null && values.length == 1 && proxy == values[0]; // 仅比较代理身份。
+                    case "hashCode" -> System.identityHashCode(proxy); // 使用对象身份散列。
+                    case "toString" -> "TimChatHistory.RoamCallback"; // 返回固定无隐私名称。
+                    default -> null; // 未知对象方法无副作用。
+                }; // 结束代理对象方法。
+            }); // 宿主即使保留此代理，也不能取回已退役的本地列表。
+            if (!sameBinding() || !isCurrent(attempt)) return; // 真正取服务及请求前复核账号、Contact 和轮次。
+            Object service = roam.service(); // 与归档原生调用相同，从 f.e() 取得当前内核消息服务。
+            Object request = roam.request.newInstance(contact, 0L, 0L, PAGE_COUNT, true, false, roamAppId.longValue()); // 参数按构造赋值证据依次为目标、消息锚点、时间锚点、数量、方向、自身包含和导航 appid。
+            if (!sameBinding() || !isCurrent(attempt)) return; // 构造请求期间切号或新请求也不能进入宿主。
+            roam.query.invoke(service, request, listener); // 每个首批处理权只允许到达这里一次，不翻页、不重试。
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 所有续取失败都回收本地快照而非清空。
+            finishLocal(attempt); // 同步回调若已完成，此调用会被 active 身份拦截。
+        }
+    }
+
+    private void receiveRoam(ReadAttempt attempt, RoamAbi roam, Object[] args) { // 过程状态继续等待，只有明确终态才领取解码权。
+        if (!isCurrent(attempt) || !sameBinding()) return; // 读取状态前仍核验当前请求、账号和会话绑定。
+        TimHistoryMerge.RoamSignal signal = args != null && args.length == 4 // 只分类完整的原生四参数回执。
+                ? roam.statuses.classify(args[0] instanceof Integer code ? code : null, args[2]) : TimHistoryMerge.RoamSignal.WAIT; // 损坏或未知状态等待原兜底，不猜成终态。
+        synchronized (readLock) { // 状态分类之后再与重发、截止和重复终态排序。
+            if (!isCurrentLocked(attempt) || attempt.local == null || !attempt.roamGate.claimRemote(signal)) return; // WAIT 不修改闸门，后续同请求 KDONE 仍可进入。
+        }
+        ChatController.History result = localOf(attempt); // 明确失败和末态错误默认保留本地。
+        try { // 完成记录仍复用原来的绑定、账号、消息和合并校验。
+            if (signal == TimHistoryMerge.RoamSignal.DONE && sameBinding() && isCurrent(attempt) && result != null // 只有 KDONE 终态可以消费消息列表。
+                    && args[3] instanceof ArrayList<?> records && !records.isEmpty()) { // 完成但空列表仍保留本地部分结果。
+                List<ChatState.Message> remote = decode(attempt, records); // 过程状态绝不会到达此处读取或解码消息。
+                result = TimHistoryMerge.firstPage(result, remote); // 单页成功保留本地独有项和不完整标志。
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 终态消息损坏或合并冲突保留本地。
+            result = localOf(attempt); // 若截止兜底已赢，当前尝试已无可交付快照。
+        }
+        finish(attempt, result); // 与兜底共用唯一最终交付权，不重发宿主请求。
+    }
+
+    private ChatController.History localOf(ReadAttempt attempt) { // 不让旧代理持有可重新发布的历史快照。
+        synchronized (readLock) { // 与替换请求和最终释放采用同一锁。
+            return isCurrentLocked(attempt) ? attempt.local : null; // 只允许仍在窗口内的当前尝试取本地数据。
+        }
+    }
+
+    private void finishLocal(ReadAttempt attempt) { // 截止任务和异常分支共用本地兜底入口。
+        finish(attempt, localOf(attempt)); // 最终仍经绑定、账号、截止与消费者单次交付检查。
+    }
+
+    private static final class RoamAbi { // 归档 class9 调用、class17 构造及回调的精确运行时验证。
+        final Class<?> callback, serviceType; // 限定回调接口及内核消息服务类型。
+        final Constructor<?> request; // 只绑定 Contact、JJIZZJ 的公开构造器。
+        final Method source, query, onResult; // 服务工厂、唯一查询和四参数回调。
+        final TimHistoryMerge.RoamStatuses statuses; // 保存四个已核实的状态实例，过程状态不能占用最终权。
+
+        RoamAbi(ClassLoader loader) throws ReflectiveOperationException { // 不在无法验证的版本放宽反射权限。
+            String kernel = "com.tencent.qqnt.kernel.nativeinterface."; // 与已证实记录和回调使用同一宿主命名空间。
+            Class<?> record = Abi.load(loader, kernel + "GetMsgsAndStatusRecord"); // 绑定真实漫游请求模型。
+            Class<?> status = Abi.load(loader, kernel + "GetMsgsStatusEnum"); // 按精确枚举类型核验状态参数。
+            callback = Abi.load(loader, kernel + "IGetMsgWithStatusCallback"); // 回调名为单数 Msg，不猜其他拼法。
+            serviceType = Abi.load(loader, "com.tencent.qqnt.kernel.api.u"); // 原生调用实际使用的公开接口。
+            Class<?> factory = Abi.load(loader, "com.tencent.qqnt.msg.f"); // class1 中公开静态 e() 提供当前内核服务。
+            if (!callback.isInterface() || !Modifier.isPublic(callback.getModifiers()) || !serviceType.isInterface() || !status.isEnum() || !Modifier.isPublic(record.getModifiers())) throw unavailable(); // 类型、公开性和枚举属性必须同时匹配。
+            request = record.getDeclaredConstructor(Abi.load(loader, "com.tencent.qqnt.kernelpublic.nativeinterface.Contact"), long.class, long.class, int.class, boolean.class, boolean.class, long.class); // 按构造器字段赋值证据固定七个实参顺序。
+            if (!Modifier.isPublic(request.getModifiers())) throw unavailable(); // 不使用私有构造器或 setAccessible。
+            source = Abi.method(factory, "e", serviceType, true); // 只接受公开静态零参数 e(): u。
+            query = Abi.method(serviceType, "getMsgsWithStatus", void.class, false, record, callback); // 只绑定一次正常历史读取。
+            onResult = Abi.method(callback, "onResult", void.class, false, int.class, String.class, status, ArrayList.class); // 精确核对状态和列表的位置。
+            statuses = new TimHistoryMerge.RoamStatuses(enumValue(status, "KDONE"), enumValue(status, "KMSGSGETTING"), // 精确加载完成和获取过程枚举常量，不使用 ordinal。
+                    enumValue(status, "KGETDONEBUTIMPORTING"), enumValue(status, "KGETDONEBUTOTHERERROR")); // 精确加载导入过程和末态错误，四项均成功才允许查询。
+        }
+
+        private static Object enumValue(Class<?> status, String name) throws ReflectiveOperationException { // 四个已知常量采用同一套严格 ABI 验证。
+            Field field = status.getDeclaredField(name); // 仅绑定归档证实的完整常量名。
+            int flags = field.getModifiers(); // 逐项检查类型、可见性、静态和最终属性。
+            if (field.getType() != status || !Modifier.isPublic(flags) || !Modifier.isStatic(flags) || !Modifier.isFinal(flags) || !field.isEnumConstant()) throw unavailable(); // 拒绝同名普通字段或其他加载器类型。
+            Object value = field.get(null); // 取得当前宿主加载器的真实枚举实例。
+            if (!status.isInstance(value)) throw unavailable(); // 缺少任何一项时不能猜状态映射。
+            return value; // 只供生产分类器按身份比较。
+        }
+
+        Object service() throws ReflectiveOperationException { // 每次续取重新获取服务，不跨账号缓存。
+            Object value = source.invoke(null); // 沿归档 f.e() 的正常服务路径。
+            if (!serviceType.isInstance(value)) throw unavailable(); // 服务未就绪时保留本地，不走替代账号或服务。
+            return value; // 交给已核验的方法句柄调用。
+        }
     }
 
     private boolean isCurrent(ReadAttempt attempt) { // 用同一把锁在宿主回执和上层调用之间核对尝试。
@@ -132,7 +265,8 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
 
     private boolean isCurrentLocked(ReadAttempt attempt) { // 仅在持有读锁时检查或退役当前尝试。
         if (active != attempt) return false; // 已被替换或完成的代理不可影响当前尝试。
-        if (System.nanoTime() - attempt.started < READ_WINDOW_NANOS) return true; // 只接受截止前的读取和回执。
+        long now = System.nanoTime(); // 同一时刻同时比较源内窗口和上层原始截止值。
+        if (now - attempt.started < READ_WINDOW_NANOS && (attempt.deadlineNanos == 0L || now - attempt.deadlineNanos < 0L)) return true; // 两个截止限制取更早者，不因续取重新计时。
         retireLocked(attempt); // 超时后释放消费者，不让晚回执产生任何历史结果。
         return false; // 未响应的错误提示由控制器自己的超时负责。
     }
@@ -149,7 +283,7 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
         if (!isCurrent(attempt)) return; // 旧轮次不再核对宿主对象，也不会更新页面。
         if (result != null && !sameBinding()) result = null; // 解析期间账号或会话变化时撤掉整批结果。
         synchronized (readLock) { // 终结与消费者提交保持同一顺序，避免在新一轮开始后交付旧批次。
-            if (!isCurrentLocked(attempt)) return; // 核对账号和会话期间也可能超时或重发。
+            if (!isCurrentLocked(attempt) || !attempt.roamGate.claimDelivery()) return; // 原身份和截止仍有效时，完成、失败或兜底仅能有一个交付赢家。
             Consumer<ChatController.History> callback = attempt.callback; // 只暂存当前轮消费者，旧代理随后无需保留它。
             retireLocked(attempt); // 先作废所有重复回执，再分发；消费者只向控制器队列提交结果。
             deliver(callback, identityLost.get() ? null : result); // 其他线程已观测失效时也不能分发历史。
@@ -158,6 +292,10 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
 
     private void retireLocked(ReadAttempt attempt) { // 仅在持有读锁且尝试仍为 active 时清理。
         active = null; // 使正在解码或将来才到达的回执失去交付资格。
+        attempt.roamGate.retire(); // 永久撤销旧轮的终态解码和交付许可，不能影响新轮独立闸门。
+        if (attempt.fallback != null) attempt.fallback.cancel(false); // 正常完成、超时或新请求均移除本轮一次性截止任务。
+        attempt.fallback = null; // 已取消的任务不再由尝试引用。
+        attempt.local = null; // 宿主保留旧代理时也不会继续保活已解析的本地历史。
         attempt.callback = null; // 即便宿主暂时保留代理，也不从尝试保活消费者。
     }
 
@@ -174,8 +312,12 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
         return false; // 只让控制器看到失败，不交付绑定不明的数据。
     }
 
-    private static final class ReadAttempt { // 独立尝试不保存宿主回执或已解析的聊天记录。
+    private static final class ReadAttempt { // 单轮只保留已校验本地快照，结束或撤销时立即清理。
         final long started = System.nanoTime(); // 保存本轮开始的单调时刻，用差值判断超时。
+        long deadlineNanos; // 主线传入的同一单调时钟截止值，发布 active 前写入。
+        ChatController.History local; // 仅在读锁内访问的本地部分结果，不能跨请求使用。
+        java.util.concurrent.ScheduledFuture<?> fallback; // 本轮唯一的截止前兜底任务，无轮询或循环调度。
+        final TimHistoryMerge.RoamGate roamGate = new TimHistoryMerge.RoamGate(); // 单轮共享终态解码与唯一交付闸门，过程回执不认领。
         Consumer<ChatController.History> callback; // 在读锁内访问，终结或替换时释放。
         boolean firstClaimed; // 在读锁内标记首屏处理权，防止宿主重复回调。
 

@@ -55,15 +55,20 @@ final class TimStandaloneChat { // 入口安装、窗口提交和原生导航的
             readHistory(result -> callback.accept(result == null || result.incomplete() ? null : result.rows())); // 适配完整回执；失败与不完整统一返回 null。
         }
 
-        @Override // 只有进入页面或用户主动刷新才尝试这个真实只读请求。
-        public void readHistory(Consumer<ChatController.History> callback) { // 如果首屏服务暂不可用，后续的用户刷新可以重新尝试建立同一个会话桥。
+        @Override // 旧调用方没有原始截止值时仍只沿用可核实的本地读取。
+        public void readHistory(Consumer<ChatController.History> callback) { // 不在兼容入口重新分配八秒预算。
+            readHistory(callback, 0L); // 零表示未提供共享截止，历史桥不会据此启动漫游。
+        }
+
+        @Override // 页面控制器提供本轮原始截止值，初次ABI解析也包含在这一预算中。
+        public void readHistory(Consumer<ChatController.History> callback, long deadlineNanos) { // 转发截止值，不重新计时、轮询或重复发请求。
             try { // 解析失败交给控制器自己的错误态，不触发宿主界面。
-                if (history == null) history = TimChatHistory.create(loader, session, account); // 仅在 ABI、会话和账号都通过检查后保存桥。
+                if (history == null) history = TimChatHistory.create(loader, session, account); // 仅在 ABI、会话和账号都通过检查后保存桥；缺少已核实appid时不猜值。
             } catch (ReflectiveOperationException error) { // 不传递原始错误或伪造空列表；运行异常由控制器处理。
                 callback.accept(null); // 显示读取失败，用户可以决定是否再刷新。
                 return; // 不在一次读取中自行重试或换用其他正常会话。
             }
-            history.readHistory(callback); // 保留真实桥返回的完整性标记和已核实记录，不经旧列表适配。
+            history.readHistory(callback, deadlineNanos); // 完整性与已核实条目保持原合同，截止时刻按控制器原值传到数据源。
         }
 
         @Override // 本阶段没有经验证的原生发送校验及回执接线。

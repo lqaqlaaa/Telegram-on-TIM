@@ -18,13 +18,68 @@ public class ChatHistoryControllerTest { // 只实例化模块自己的控制器
     private static final List<ChatState.Message> LOCAL = List.of(FIRST); // 只含来源已核实的部分记录。
     private static final List<ChatState.Message> FULL = List.of(FIRST, SECOND); // 完整回执保留来源给出的条目顺序。
 
+    @Test // 通过真实刷新入口验证八秒预算只交给带截止时间的来源方法。
+    public void refreshUsesDeadlineEntryWithinItsEightSecondWindow() { // 来源替身拒绝旧入口，避免兼容默认方法掩盖接线错误。
+        List<Long> deadlines = new ArrayList<>(); // 只记录生产控制器实际传来的截止时间，不在替身中计算预算。
+        ChatController.Source source = new ChatController.Source() { // 明确的来源端口替身，只投递合成完整回执。
+            @Override // 禁止控制器绕过历史契约调用旧列表入口。
+            public void read(Consumer<List<ChatState.Message>> callback) { // 该入口没有截止时间，不能满足本用例。
+                throw new AssertionError("刷新不应调用旧列表入口"); // 误接线必须直接导致用例失败。
+            }
+            @Override // 禁止控制器只调用不带截止时间的历史入口。
+            public void readHistory(Consumer<ChatController.History> callback) { // 该入口仅用于发现遗漏新重载的生产调用。
+                throw new AssertionError("刷新应调用带截止时间的入口"); // 不提供后备结果掩盖错误。
+            }
+            @Override // 只在本轮约定的新入口接受生产请求。
+            public void readHistory(Consumer<ChatController.History> callback, long deadlineNanos) { // 保留控制器给出的原始单调时钟值。
+                deadlines.add(deadlineNanos); // 每次调用追加一次，便于检测重复读取。
+                callback.accept(new ChatController.History(FULL, false)); // 立即回执仍须经控制器的零延时队列才能绘制。
+            }
+            @Override // 本用例不授权替身执行任何发送。
+            public void send(String text, Consumer<ChatController.Delivery> callback) { // 仅验证历史入口，不构造发送结果。
+                throw new AssertionError("读取测试不应发起发送"); // 意外副作用直接失败。
+            }
+        };
+        Harness f = new Harness(); // 仅复用此测试替身的 UI 和 Screen 端口，不启动其自带控制器。
+        ChatController controller = new ChatController("测试会话", false, true, source, f, f); // 由真实控制器连接上述来源和现有手动队列。
+        long before = System.nanoTime(); // 在刷新调用之前记录实际单调时间下界。
+        controller.refresh(); // 唯一一次触发生产历史请求，不直接调用来源的新入口。
+        long after = System.nanoTime(); // 在刷新返回后记录实际单调时间上界。
+        assertEquals(1, deadlines.size()); // 本轮只能向带截止时间入口发起一次请求。
+        assertTrue(deadlines.get(0) - before >= 8_000_000_000L); // 截止时间不得早于刷新前时刻加八秒。
+        assertTrue(deadlines.get(0) - after <= 8_000_000_000L); // 截止时间不得晚于刷新后时刻加八秒。
+        f.assertState(ChatState.Phase.LOADING, List.of()); // 同步来源回执仍不能绕过 UI 队列发布就绪态。
+        f.drain(); // 消费控制器实际排队的回执，不休眠或推进真实时间。
+        f.assertState(ChatState.Phase.READY, FULL); // 新入口必须保留完整回执的条目、阶段和发送权限。
+        assertNull(f.deadline); // 成功回执须取消控制器登记的历史超时任务。
+    }
+
+    @Test // 旧单参来源依靠真实接口默认方法兼容双参入口，不在替身中复刻委托。
+    public void defaultDeadlineEntryCallsLegacyHistoryOnceAndPreservesReceipts() { // 同时检查不完整对象身份和失败空回执。
+        Harness f = new Harness(); // 此来源替身仅覆写单参 readHistory，双参实现来自生产接口。
+        ChatController.Source source = f; // 通过生产端口调用默认重载，避免测试自行编写转发逻辑。
+        List<ChatController.History> received = new ArrayList<>(); // 保存默认方法实际交付的回执对象。
+        source.readHistory(received::add, 1L); // 截止值是明确的测试输入，旧源不应重新解释它。
+        assertEquals(1, f.reads.size()); // 一次双参请求必须且只能调用一次旧单参方法。
+        assertTrue(received.isEmpty()); // 默认方法不能抢先合成成功或失败回执。
+        ChatController.History partial = new ChatController.History(LOCAL, true); // 合成含完整性标志的回执以检查无损转发。
+        f.reads.get(0).accept(partial); // 从旧单参来源持有的真实消费者交付结果。
+        assertEquals(1, received.size()); // 一份旧回执只向双参调用者交付一次。
+        assertSame(partial, received.get(0)); // 必须原样保留回执对象，包括列表与不完整标志。
+        source.readHistory(received::add, 2L); // 独立发起下一次默认委托以检查失败语义。
+        assertEquals(2, f.reads.size()); // 第二次调用也只增加一次旧入口请求。
+        f.reads.get(1).accept(null); // 旧来源明确报告读取失败，不能被包装为完整空历史。
+        assertEquals(2, received.size()); // 失败回执也只交付一次。
+        assertNull(received.get(1)); // 默认重载必须保持失败空值的原语义。
+    }
+
     @Test // 证明有数据不等于读全；只有完整回执允许正常就绪。
     public void partialRowsAreVisibleWithoutSendingUntilComplete() { // 从实际刷新入口依次投递部分、完整非空和完整空结果。
         Harness f = new Harness(); // 初始会话有发送授权，无已显示记录。
         f.controller.refresh(); // 发起首轮历史读取。
         f.deliver(0, new ChatController.History(LOCAL, true)); // 模拟只能核实本地记录的来源。
         f.assertState(ChatState.Phase.ERROR, LOCAL); // 部分记录必须可见，但不是可发送的就绪态。
-        assertEquals("聊天记录读取不完整，仅显示已核实的本地记录，可刷新重试。", f.shown.status()); // 本轮有条目时完整保留原本地记录提示。
+        assertEquals("聊天记录读取不完整，仅显示已核实的记录，可刷新重试。", f.shown.status()); // 精确核对部分记录提示，适用于来源已核实的本地或漫游条目。
         f.controller.send("待发草稿"); // 即使绕过按钮调用入口，也不能触发提交或清稿。
         f.controller.refresh(); // 用户再次读取，不自动重试发送。
         f.deliver(1, new ChatController.History(FULL, false)); // 由新一轮回执提供完整历史。
@@ -41,7 +96,7 @@ public class ChatHistoryControllerTest { // 只实例化模块自己的控制器
         f.controller.refresh(); // 开始首次加载。
         f.deliver(0, new ChatController.History(List.of(), true)); // 首轮零条但读取未完成。
         f.assertState(ChatState.Phase.ERROR, List.of()); // 没有可显示记录也不能冒充成功。
-        assertEquals("聊天记录读取不完整，暂无已核实的本地记录，可刷新重试。", f.shown.status()); // 无旧记录时完整保留原提示。
+        assertEquals("聊天记录读取不完整，暂无已核实的记录，可刷新重试。", f.shown.status()); // 精确核对零条且未读全的提示，不将其误报为完整空历史。
         f.controller.refresh(); // 再读以建立可信记录基线。
         f.deliver(1, new ChatController.History(FULL, false)); // 提供一份已确认完整的历史。
         f.assertState(ChatState.Phase.READY, FULL); // 确认第三轮之前确实已加载过历史。

@@ -19,6 +19,10 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
             read(rows -> callback.accept(rows == null ? null : new History(rows, false))); // 非 null 列表（含空列表）表示完整，null 仍表示读取失败。
         }
 
+        default void readHistory(Consumer<History> callback, long deadlineNanos) { // 截止值由本轮控制器一次性计算，旧来源无需改变自己的回执合同。
+            readHistory(callback); // 默认只转发一次，不重置预算、不重复读取或发送。
+        }
+
         void send(String exactText, Consumer<Delivery> callback); // 仅提交用户明确选择的文本；结果有歧义须如实回传 UNKNOWN。
     }
 
@@ -55,6 +59,7 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
 
     void refresh() { // 由首次打开、用户刷新或已确证发送触发，须在 UI 队列调用。
         if (screen == null || readTicket != null || sendTicket != null) return; // 关闭、取数未完或在途发送时不叠加请求。
+        long deadlineNanos = System.nanoTime() + READ_LIMIT * 1_000_000L; // 从本轮入口固定八秒绝对截止，包含页面排队和数据桥解析的耗时。
         Object token = new Object(); // 每次历史都领取一个独立身份。
         readTicket = token; // 回执乱序或重复时只能取回本轮的身份。
         readDeadline = () -> readFinished(token, null); // 超时按历史不可用处理，保留最近一次已加载数据。
@@ -67,7 +72,7 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
             source.readHistory(history -> queue.post(() -> { // 历史回执可以从任意线程回来，状态变更只在 UI 队列。
                 ChatController live = owner.get(); // 页面已经释放时可以直接丢弃这一批结果。
                 if (live != null) live.readFinished(token, history); // 把已核实条目和完整性一起交给仍在当前页的控制器。
-            }, 0L)); // 不引入人为延时，仍把回执排到 UI 队列再处理。
+            }, 0L), deadlineNanos); // 回执仍排入UI队列，原始截止值向下传递，包装器不得重新加八秒。
         } catch (RuntimeException | LinkageError error) { // 只使用固定错误提示，不传递宿主异常中的会话内容。
             readFinished(token, null); // 没有成功回执则保留当前快照并等待明确重试。
         }
@@ -93,13 +98,13 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
 
         if (history.incomplete()) { // 未读全不能宣称历史已成功加载，即使本轮已核实零条。
             String note; // 分开说明本轮核实的记录、沿用的旧记录以及无可显示记录三种情况。
-            if (!verified.isEmpty()) { // 只有本轮提供了已核实条目，才使用本地记录提示。
+            if (!verified.isEmpty()) { // 本轮的本地与漫游条目均已核实才允许显示，不推测尚未读到的历史。
                 current = verified; // 用本轮核实的非空列表替换旧记录。
-                note = "聊天记录读取不完整，仅显示已核实的本地记录，可刷新重试。"; // 保留本轮有部分记录时的原提示。
+                note = "聊天记录读取不完整，仅显示已核实的记录，可刷新重试。"; // 部分批次可以含漫游结果，不把全部条目误称为本地来源。
             } else if (!current.isEmpty()) { // 本轮核实到零条，但页面仍有上一份可信记录。
-                note = "聊天记录读取不完整，保留上次已核实的记录，可刷新重试。"; // 不把旧快照误称为本轮本地记录。
+                note = "聊天记录读取不完整，保留上次已核实的记录，可刷新重试。"; // 不把旧快照误称为本轮已读取的记录。
             } else { // 本轮和之前都没有可展示的已核实条目。
-                note = "聊天记录读取不完整，暂无已核实的本地记录，可刷新重试。"; // 保留原提示，不把未读全误报为会话为空。
+                note = "聊天记录读取不完整，暂无已核实的记录，可刷新重试。"; // 没有记录可显示不等于已经核实会话为空。
             }
             show(ChatState.Phase.ERROR, note); // 沿用既有错误态，保持可刷新且禁止提交消息。
             return; // 不进入只对完整结果开放的就绪状态。
