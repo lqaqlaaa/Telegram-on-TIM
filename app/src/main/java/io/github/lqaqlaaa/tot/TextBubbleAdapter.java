@@ -7,10 +7,14 @@ import android.graphics.drawable.Drawable; // 保存宿主原背景，供失败�
 import android.graphics.drawable.GradientDrawable; // 只接纳标准的纯色矩形。
 import android.graphics.drawable.LayerDrawable; // 在单层图形上下预留组内或组间空隙。
 import android.graphics.drawable.ShapeDrawable; // 识别本模块工厂已交付的气泡。
+import android.os.Handler; // 正文尚不存在时也能从主线程队列唤醒本轮检查。
+import android.os.SystemClock; // 按首次登记的运行时间限制补查窗口，不受系统校时影响。
 import android.os.Looper; // 将视图修改限制在主线程。
 import android.view.View; // 同时兼容普通文本控件和非 TextView 的快速控件。
 import android.widget.LinearLayout; // 仅识别正文与选择框之间的直接容器。
+import java.lang.ref.WeakReference; // 延迟任务不保活内容组件、消息或旧文字绑定。
 import java.lang.reflect.Method; // 初始化时缓存宿主已核实的 UI 方法，不遍历消息对象。
+import java.util.ArrayList; // 仅登记尚在等待正文、底图或挂窗的少数票据。
 import java.util.List; // 仅在 TIM 提交分组之前同步检查相邻项的控件类型。
 import java.util.concurrent.atomic.AtomicBoolean; // 为可能跨线程的分组观察限制首次失败提示。
 import de.robv.android.xposed.XC_MethodHook; // 同时跟随完整绑定和独立换肤。
@@ -25,6 +29,8 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
     private final Method group; // 复用 TIM 已有的同人分组结果。
     private final Object styles; // 只保留宿主无参样式工具的单例。
     private final BindDepth depth = new BindDepth(); // 在主线程按组件身份合并完整绑定与换肤，不吞掉其他组件的回调。
+    private final Handler main = new Handler(Looper.getMainLooper()); // 只有主线程可以调度并执行补查，不依赖尚未挂窗的视图队列。
+    private final ArrayList<Late> waiting = new ArrayList<>(); // 按弱组件身份撤销旧轮次，不调用宿主的相等方法。
     private final boolean[] applied = new boolean[4]; // 日夜收发分别报告，换肤不沿用首次状态。
     private final boolean[] skipped = new boolean[4]; // 分日夜和收发报告，不能用白天的跳过日志掩盖夜间问题。
     private boolean nativeFont; // 文字度量异常时只报告一次，保留已通过校验的底图。
@@ -94,6 +100,11 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         if (!ready || Looper.myLooper() != Looper.getMainLooper()) return; // 注册未完成或异步预处理时不读写主线程绑定状态。
         if (!depth.enter(param.thisObject)) return; // 同一组件的内层回调只计数，不重复还原；其他组件仍可独立换肤。
         try { // 清理失败也不能阻止原生绑定。
+            for (int i = waiting.size() - 1; i >= 0; i--) { // 只在最外层重绑前逆序回收，避免嵌套换肤误撤本轮。
+                Late late = waiting.get(i); // 取一份尚未到期的任务。
+                Object owner = late.ticket.owner.get(); // 只在比较期间临时持有组件。
+                if (owner == null || owner == param.thisObject) late.stop(); // 即使旧轮正文尚为空也必须使其排队任务失效。
+            }
             TextBinding.reset(param.thisObject); // 去除旧行的字体下限、内缩和测量监听。
         } catch (RuntimeException | LinkageError error) { // 仅记录异常类型。
             if (!failed) TotEntry.log("文字重绑还原失败：" + error.getClass().getSimpleName()); // 不输出异常内容。
@@ -108,7 +119,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         try { // 所有提前返回和异常都必须经过退出逻辑。
             if (!ready || !depth.outermost(content)) return; // 内层完整绑定和换肤都留给最外层统一安装。
             if (param.hasThrowable() || param.args[0] == null) return; // 不覆盖绑定失败或空行的宿主状态。
-            apply(content, param.args[0]); // 安装期间仍保留本层深度，防止同步回调再次登记同一组件。
+            first(content, param.args[0], !bind.equals(param.method)); // 只有真实最外层回调能创建一轮等待，内嵌换肤不重复排队。
         } catch (Exception | LinkageError error) { // 不将反射细节或消息内容带到日志。
             if (!failed) TotEntry.log((bind.equals(param.method) ? "普通文字绑定" : "普通文字换肤") + "适配异常：" + error.getClass().getSimpleName()); // 区分失败入口，不记录正文。
             failed = true; // 防止异常刷屏。
@@ -117,25 +128,128 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         }
     }
 
-    private void apply(Object content, Object row) throws Exception { // 只检查宿主已经放好的背景，不重新计算任何会话关系。
-        View text = (View) body.invoke(content); // 获取当前文字控件，不调用读取文字的接口。
-        boolean outgoing = (boolean) self.invoke(row); // 每次重绑重新确定收发方向。
-        int side = outgoing ? 1 : 0; // 供两侧独立的首次诊断使用。
-        if (text == null) return; // 尚未创建控件时等待下一次宿主绑定。
-        boolean night = HostPalette.night(text.getContext()); // 在检查透明度前读取应用内主题，引用与文字使用同一来源。
-        int key = side + (night ? 2 : 0); // 每种方向及主题独立判断，不复用上一条消息的配色。
+    private View target(Object content, View text) throws Exception { // 首次绑定和迟到复查共用同一条正文至选择框的定位规则。
         View target = text; // 优先采用实际正文控件的背景。
         Drawable inner = text.getBackground(); // 缓存本轮底图引用，不读取显示内容。
         if ((inner == null || emptyColor(inner)) && text.getParent() instanceof LinearLayout parent) { // 透明占位与没有内层背景均可能由中间层实际绘制。
             Object outer = container.invoke(content); // 只沿明确的正文到选择框路径核验。
             if (outer != null && parent != outer && parent.getParent() == outer && parent.getBackground() != null) target = parent; // 绝不替换外层选择框。
         }
+        return target; // 只返回实际文字控件或已确认的直接承载层。
+    }
+
+    private void first(Object content, Object row, boolean skin) throws Exception { // 只从宿主的真实绑定或独立换肤入口启动等待。
+        View text = (View) body.invoke(content); // 获取当前文字控件，不调用读取文字的接口。
+        if (text == null) { // 组件存在并不代表正文已经创建。
+            defer(content, row, null, true); // 用空绑定票据等待真实正文和可接管的静态底图。
+            return; // 无控件时不伪造占位绑定。
+        }
+        View surface = target(content, text); // 在写入之前确定此次真实承载层。
+        Drawable before = surface.getBackground(); // 只允许原先确实缺图的观察绑定升级，不能把动态皮肤视作空底。
+        boolean vacant = before == null || emptyColor(before); // 无图和标准透明色占位都可能晚于正文返回。
+        apply(content, row, text, surface, null); // 同步安装原有样式或登记只读观察绑定。
+        TextBinding bound = TextBinding.find(content); // 只给刚才交付的同一正文和目标登记等待。
+        if (bound == null || bound.text != text || bound.target != surface) return; // 安装失败或发生换绑时不借用另一轮结果。
+        boolean missing = vacant && bound.box == null; // 未接管且起初确实缺图时才能走迟到安装分支。
+        if (missing || (skin && !ChatRows.currentText(bound))) defer(content, row, bound, missing); // 独立换肤已装配则不再补交，空底仍需等待实图。
+    }
+
+    private void defer(Object content, Object row, TextBinding bound, boolean missing) { // 每个组件仅由一次真实回调建立一张弱身份票据。
+        Late late = new Late(new TextTicket<>(content, row, bound, missing)); // 区分原先无绑定和原绑定已回收，不能混用两种空值。
+        waiting.add(late); // 先登记，确保投递失败也能统一撤销。
+        late.schedule(); // 只投递最近的一个检查点，不批量占用主线程队列。
+    }
+
+    private final class Late implements Runnable { // 任务只持有适配器和弱票据，不捕获控件、消息或原始参数。
+        private final TextTicket<TextBinding> ticket; // 同一张票据贯穿所有检查，绝不借用后来登记的绑定。
+        private final long start = SystemClock.uptimeMillis(); // 从真实回调时开始计算，不因正文出现而延长。
+
+        Late(TextTicket<TextBinding> ticket) { // 为这一轮建立独立的可取消回调身份。
+            this.ticket = ticket; // 只持有传入的弱引用集合。
+        }
+
+        private void stop() { // 换绑、过期、成功和异常共用同一清理路径。
+            ticket.cancel(); // 即使回调已经出队也不能再次通过身份检查。
+            waiting.remove(this); // 仅移除自身，不撤销同一组件后来创建的任务。
+            main.removeCallbacks(this); // 取消主线程尚未执行的投递。
+        }
+
+        private void schedule() { // 主线程拥堵时跳过错过的检查点，禁止集中追赶。
+            long delay = ticket.nextDelay(SystemClock.uptimeMillis() - start); // 只消耗本次宿主绑定的时间预算。
+            if (delay < 0 || !main.postDelayed(this, delay)) stop(); // 票据失效、窗口到期或队列拒绝时不再等待。
+        }
+
+        @Override // 主线程按本轮票据重新查询正文，绝不调用宿主绑定或换肤方法。
+        public void run() { // 排队期间组件、消息和视图均可能被回收复用。
+            if (Looper.myLooper() != Looper.getMainLooper()) return; // 异常线程不读取控件或主线程索引。
+            Object content = ticket.owner.get(); // 仅在本次回调栈临时持有组件。
+            Object row = ticket.item.get(); // 只用于同一消息的对象身份校验和装饰交接。
+            try { // 宿主方法失效时终止本轮，不把异常带到主线程循环。
+                if (SystemClock.uptimeMillis() - start <= 2600 && ticket.matches(content, row, TextBinding.find(content)) && check(content, row)) { // 长时间挂起、撤销和换绑后不能写入。
+                    schedule(); // 仅尚未满足条件的同一轮检查可续排。
+                    return; // 正常续排不移除刚刚登记的任务。
+                }
+            } catch (Exception | LinkageError ignored) { // 查询或样式失败交还宿主，不重复尝试有副作用的安装。
+            }
+            stop(); // 成功、失效或异常都释放本轮队列和弱引用。
+        }
+
+        private boolean check(Object content, Object row) throws Exception { // 返回真只表示仍需等待，不代表已成功安装。
+            TextBinding bound = ticket.expected.get(); // 绑定缺失只允许发生在最初没有正文的分支。
+            View text = (View) body.invoke(content); // 每个检查点都读组件此刻的实际正文，不沿用旧控件猜测。
+            if (text == null) return true; // 正文尚未创建，不在其他行查找替代控件。
+            if (bound != null && bound.text != text) return false; // 同一组件已换正文时终止旧轮。
+            if (!ChatRows.sameItem(text, row)) return true; // 等待当前普通文字实际挂入同一项的行根。
+            if (!ticket.matches(content, row, TextBinding.find(content))) return false; // 行归属查询期间发生换绑则不再动作。
+            if (ticket.missing) { // 只有起初无正文或空底的绑定允许迟到安装。
+                View surface = target(content, text); // 透明正文的直接承载层也可能在此时才建立。
+                Drawable candidate = surface.getBackground(); // 后到的图层必须通过和补图一致的静态白名单。
+                if (eligible(text, surface, candidate)) { // 空底、动态、按压或着色期间不撤销现有观察绑定。
+                    apply(content, row, text, surface, this); // 只进入本模块的安装逻辑，不回到首次入口创建第二轮等待。
+                    return false; // 本轮最多发起一次迟到安装。
+                }
+            }
+            if (bound == null) return true; // 只有真实正文和静态底图同时就绪才创建迟到绑定。
+            if (bound.target != text && text.getParent() != bound.target) return true; // 原容器尚未接回正文时禁止交付旧锚点。
+            if (!interactiveFree(text, bound.target)) return true; // 不在交互期间重装行装饰。
+            boolean decorated = ChatRows.currentText(bound); // 整行回调可能已经成功接住独立换肤结果。
+            if (body.invoke(content) != text || !ChatRows.sameItem(text, row) || !ticket.matches(content, row, TextBinding.find(content))) return false; // 真实正文、当前消息与绑定必须同时保持不变。
+            if (ticket.offer(decorated)) ChatRows.text(row, bound); // 已成功的换肤最多补交一次，不拆绑定、不再套样式。
+            return ticket.missing; // 只读观察绑定交付后仍可等待静态底图，已接管的换肤到此结束。
+        }
+
+        private boolean accept(Object content, Object row, View text, View surface, Drawable candidate) throws Exception { // 计算完分组和主题后再提交，避免提前拆掉仍有效的观察绑定。
+            TextBinding bound = TextBinding.find(content); // 只在本次同步提交期间持有现有绑定。
+            if (!ticket.missing || !ticket.matches(content, row, bound) || (bound != null && (bound.box != null || bound.text != text))) return false; // 严禁把已接管的正文当作空底再次安装。
+            if (body.invoke(content) != text || target(content, text) != surface || !ChatRows.sameItem(text, row)) return false; // 必须仍是这一项的同一个正文和同一个承载层。
+            if (!eligible(text, surface, candidate) || !ticket.matches(content, row, TextBinding.find(content))) return false; // 图层、交互或登记变化时保留原观察绑定。
+            if (bound != null) TextBinding.reset(content); // 确认静态图已到才撤销本轮只读绑定及其旧装饰。
+            return body.invoke(content) == text && target(content, text) == surface && ChatRows.sameItem(text, row) && eligible(text, surface, candidate) && ticket.owner.get() == content && ticket.item.get() == row && TextBinding.find(content) == null; // 清理期间若重入、换图、换项或出现新绑定则停止写入。
+        }
+    }
+
+    private static boolean interactiveFree(View text, View surface) { // 同时保护正文、底板和直接选择框的交互状态。
+        if (!idle(surface) || (surface != text && !idle(text))) return false; // 动画、着色、禁用和按压状态一律等待。
+        return !(surface.getParent() instanceof View parent) || !(parent.isPressed() || parent.isSelected() || parent.isActivated()); // 外层可能单独承担长按及多选反馈。
+    }
+
+    private static boolean eligible(View text, View target, Drawable candidate) { // 迟到安装不能把透明、动态或自定义皮肤当作原生静态图。
+        return candidate != null && target.getBackground() == candidate && interactiveFree(text, target) && Color.alpha(surface(candidate)) == 255 && candidate.getAlpha() == 255; // 同一对象仍在且确认为不透明静态矩形才可提交。
+    }
+
+    private void apply(Object content, Object row, View text, View target, Late retry) throws Exception { // 只安装本模块样式，不在此处开新一轮正文补查。
+        boolean outgoing = (boolean) self.invoke(row); // 每次重绑重新确定收发方向。
+        int side = outgoing ? 1 : 0; // 供两侧独立的首次诊断使用。
+        boolean night = HostPalette.night(text.getContext()); // 在检查透明度前读取应用内主题，引用与文字使用同一来源。
+        int key = side + (night ? 2 : 0); // 每种方向及主题独立判断，不复用上一条消息的配色。
         Drawable old = target.getBackground(); // 保留宿主原图，重绑时仅恢复本次覆盖的对象。
         int source = surface(old); // 完全透明也用作不支持的动态和自定义图层的哨兵值。
+        Appearance appearance = Appearance.current(); // 记录生成底色与圆角时的配置身份，用户保存新外观后不再补旧图。
         int fill = HostPalette.standardFill(outgoing, night, source); // 只为已验证的标准静态矩形放行夜间接收叠色。
         ColorStateList tint = target.getBackgroundTintList(); // 主题可能在 View 上单独提供颜色，状态列表仍属于宿主。
         boolean fixedTint = tint != null && !outgoing && night && !tint.isStateful() && Color.alpha(tint.getDefaultColor()) != 0; // 仅在深色接收侧暂时解除可见的静态着色。
         if (Color.alpha(fill) != 255 || (tint != null && !fixedTint)) { // 图片、空底、状态色和未适配皮肤不能强制重绘。
+            if (retry != null) return; // 复核时已改为受保护皮肤，保留原观察绑定，禁止重复登记。
             String reason = old == null ? "没有底图" : tint != null && !fixedTint ? "保留宿主着色" : "透明、动态或未识别背景 " + old.getClass().getSimpleName(); // 仅报告 UI 类型，不输出行信息。
             if (!skipped[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "深色" : "浅色") + "正文跳过换色：" + reason); // 跳过原因与主题来源分开呈现。
             skipped[key] = true; // 不逐条记录消息。
@@ -151,7 +265,9 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         ShapeDrawable bubble = ClassicBubble.create(outgoing, fill, BubbleTheme.radiusPx(density), position, source); // 保留换色前的宿主原底，复用时仍按当前主题选色。
         LayerDrawable background = new LayerDrawable(new Drawable[]{bubble}); // 不照搬旧图层四边的 10 dp 内缩。
         background.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只留纵向间距，物理尾侧空间由正文内距承担。
+        if (retry != null && !retry.accept(content, row, text, target, old)) return; // 只有同轮真实正文收到静态底图后才移交原绑定。
         View surfaceView = target; // 恢复闭包只持有本轮的控件和样式快照，不捕获消息行。
+        TextBinding.Recovery<Drawable> recovery = new TextBinding.Recovery<>(old, background); // 让后写检查与解绑共用同一份可更新的原图记录。
         Padding prior = new Padding(surfaceView); // 保存四边、方向与静态着色，避免换肤时沿用旧值。
         Runnable pending = null; // 字体调整完成但监听尚未登记时，由创建方负责撤回。
         Runnable ink = null; // 字色和底板必须成对恢复，即使本行没有安装其他装饰。
@@ -176,10 +292,11 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
                     restoreInk.run(); // 优先交还原始颜色状态表。
                     if (undo != null) undo.run(); // 独立恢复字号、行高和行距。
                 } finally { // 分别核对背景和内距，避免只换图后遗留上一条的间距。
-                    prior.restore(surfaceView, old, background, box, false); // 仅撤回仍属于本次模块写入的属性。
+                    prior.restore(surfaceView, recovery.original(), recovery.applied, box, false); // 只撤回仍属本轮的属性，交还最后一次接管前的原生底图。
                 }
             });
             ChatRows.text(row, TextBinding.find(content)); // 登记完成后同步交付本次行和绑定，不额外保留消息行。
+            installed.watch(recovery, binding -> repair(binding, recovery, appearance, night, density, outgoing, fill)); // 仅接管成功才启用有限复查，闭包不捕获行、组件或控件。
         } catch (Exception | Error failure) { // 字体、监听登记或行级附加处理失败时撤销已完成的部分。
             try { // 清理失败只作为补充信息，不覆盖原失败原因。
                 if (installed != null) { // 已登记的绑定必须先清理行级附加内容和监听。
@@ -205,6 +322,37 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         }
     }
 
+    private static boolean idle(View view) { // 正文及实际底板都要让出按压、选中、禁用和动画状态。
+        if (!view.isShown() || !view.isEnabled() || view.isPressed() || view.isSelected() || view.isActivated() || view.isFocused()) return false; // 不把交互反馈识别为宿主回写。
+        return !view.isInLayout() && view.getAlpha() == 1f && view.getAnimation() == null && view.getBackgroundTintList() == null; // 不在布局中写图，不解除后加的透明度、动画或着色。
+    }
+
+    private static void repair(TextBinding binding, TextBinding.Recovery<Drawable> recovery, Appearance appearance, boolean night, float density, boolean outgoing, int fill) { // 只修复本轮已接管的底图，不重放宿主绑定或文字排版。
+        View view = binding.target; // 只检查初次确认过的正文或直接容器，不另找替代控件。
+        Drawable candidate = view.getBackground(); // 保存这次实际看到的后写对象，提交时再核对身份。
+        if (candidate == recovery.applied || candidate == null || !idle(view)) return; // 正常显示、撤去底图及交互中的控件均不写入。
+        if (view != binding.text) { // 中间容器只在正文仍为透明占位时继续承载气泡。
+            Drawable inner = binding.text.getBackground(); // 不触碰后来由正文自己接管的皮肤。
+            if (!idle(binding.text) || (inner != null && !emptyColor(inner))) return; // 正文有独立背景或正被操作时保留两层原状。
+        }
+        if (view.getParent() instanceof View parent && (parent.isPressed() || parent.isSelected() || parent.isActivated())) return; // 外层选择框可能独自承担长按和多选反馈。
+        int source = surface(candidate); // 复用首次接管的静态图层白名单，拒绝状态图、滤镜、自定义形状和多层皮肤。
+        if (Color.alpha(source) != 255 || candidate.getAlpha() != 255) return; // 延迟检查比首次绑定更保守，不能把淡入过程误当作夜间静态叠色。
+        if (HostPalette.night(binding.text.getContext()) != night || Appearance.current() != appearance) return; // 宿主昼夜或用户配置变化后交由真正换肤处理。
+        if (view.getResources().getDisplayMetrics().density != density || HostPalette.standardFill(outgoing, night, source) != fill) return; // 不复用旧窗口尺寸或与本轮字色不匹配的底色。
+        if (recovery.applied.getCallback() != null && recovery.applied.getCallback() != view) return; // 原模块图层已交给其他控件时不抢回其绘制回调。
+        Padding keep = new Padding(view); // 保留此刻的相对方向、昵称顶部和时钟底部留位，不重新套用初始内距。
+        boolean current = binding.current(); // 最后核对主线程、组件登记、父链、当前消息及行装饰身份。
+        if (!recovery.claim(candidate, view.getBackground(), current)) return; // 身份核查期间再次换图或额度耗尽时不写入，也不替换恢复基线。
+        try { // 换图可能由系统自动套用图层自带的内距。
+            view.setBackground(recovery.applied); // 原样放回本轮图层，不改文字、字体、着色和业务状态。
+            if (!keep.matches(view) && binding.current() && view.getBackground() == recovery.applied) keep.write(view); // 仅系统改动四边且仍属本轮时复原，避免无效重排。
+        } catch (RuntimeException | LinkageError failure) { // 部分写入失败时也必须保留宿主随后换上的其他图层。
+            if (binding.current() && view.getBackground() == recovery.applied) keep.restore(view, candidate, recovery.applied, binding.box, true); // 只回退刚才的补图和伴随的内距变化。
+            throw failure; // 由本轮观察器结束剩余投递，不让故障循环触发。
+        }
+    }
+
     private static final class Padding { // 保存四边及其坐标模式，不持有控件、组件或行对象。
         private final ColorStateList tint; // 记录本次换图前的着色对象，重绑时不覆盖宿主新设置的颜色。
         private final boolean relative; // 区分起止方向内距与物理左右内距。
@@ -220,6 +368,11 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             top = view.getPaddingTop(); // 上方不受布局方向影响。
             last = relative ? view.getPaddingEnd() : view.getPaddingRight(); // 保留原始起止关系，兼容方向切换。
             bottom = view.getPaddingBottom(); // 下方内距与上方独立保存。
+        }
+
+        private boolean matches(View view) { // 比较背景写入前后的真实内距，方向模式变化也必须识别。
+            if (relative != view.isPaddingRelative() || top != view.getPaddingTop() || bottom != view.getPaddingBottom()) return false; // 先核对坐标语义和上下预留空间。
+            return first == (relative ? view.getPaddingStart() : view.getPaddingLeft()) && last == (relative ? view.getPaddingEnd() : view.getPaddingRight()); // 左右两侧沿用原坐标系比较。
         }
 
         private void write(View view) { // 原样交还四边和方向设置。
@@ -272,5 +425,47 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
         if (drawable == null || drawable.isStateful() || drawable.getColorFilter() != null) return false; // 动态及受滤镜控制的效果不做静态替换。
         if (drawable.getClass() == ColorDrawable.class) return true; // 纯色 Drawable 的 alpha 就是其颜色通道，稍后按主题和方向判断。
         return drawable.getAlpha() == 255; // 普通矩形或外层的独立透明动画仍须保护。
+    }
+}
+
+final class TextTicket<B> { // 只保存可撤销的弱身份和有限调度状态，独立于 Android 与宿主框架。
+    private static final int[] AT = {32, 120, 360, 720, 1100, 1650, 2400}; // 有限检查覆盖早期挂窗和一秒后到达的原生底图。
+    final WeakReference<Object> owner; // 按组件实例撤销，绝不通过值相等匹配。
+    final WeakReference<Object> item; // 仅为本轮当前消息保留弱身份。
+    final WeakReference<B> expected; // 观察绑定及已接管绑定均不得通过队列保活。
+    final boolean missing; // 只有起初无正文或空底才允许进入迟到安装。
+    private final boolean absent; // 区分原本无绑定与旧绑定已经被回收。
+    private boolean offered; // 已有装饰或已补交都消耗唯一一次交付资格。
+    private int next; // 下一次尚未投递的绝对检查点。
+
+    TextTicket(Object content, Object row, B bound, boolean missing) { // 每次真实回调使用独立票据，同组件下一轮不得复用。
+        owner = new WeakReference<>(content); // 不通过延迟任务持有组件与窗口。
+        item = new WeakReference<>(row); // 不复制消息内容，也不保留强引用。
+        expected = new WeakReference<>(bound); // 绑定由其控件监听持有，票据只负责比较。
+        absent = bound == null; // 仅初次缺少正文时允许索引为空。
+        this.missing = missing; // 已有底图的独立换肤只能补交绑定。
+    }
+
+    boolean matches(Object content, Object row, B live) { // 即使同一个组件再次绑定同一项也必须匹配旧轮状态。
+        if (content == null || row == null || owner.get() != content || item.get() != row) return false; // 任一端失效、被撤销或换项都禁止继续。
+        return absent ? live == null : live != null && expected.get() == live; // 回收过的旧绑定绝不能冒充最初就没有正文的空票据。
+    }
+
+    boolean offer(boolean decorated) { // 交付前先锁定本轮唯一机会，防同步重入重复装配。
+        if (offered || owner.get() == null || item.get() == null || expected.get() == null) return false; // 空票据、旧票据和重复交付全部拒绝。
+        offered = true; // 整行已接住也视为交接完成，后续不因装饰撤销而复活。
+        return !decorated; // 只有尚未装配的独立结果需要补交。
+    }
+
+    long nextDelay(long elapsed) { // 用单一时间轴限制总投递数，不因补交或迟到而重启。
+        if (elapsed < 0 || owner.get() == null || item.get() == null || (!absent && expected.get() == null)) return -1; // 无主任务和异常时钟立即停止。
+        while (next < AT.length && AT[next] <= elapsed) next++; // 主线程拥堵时跳过所有过期检查点。
+        return next < AT.length ? AT[next++] - elapsed : -1; // 到期后不追发任务。
+    }
+
+    void cancel() { // 先清空三方身份，已出队的旧回调也不能通过校验。
+        owner.clear(); // 使同一组件重绑前的票据失效。
+        item.clear(); // 不再允许本次消息参加归属核对。
+        expected.clear(); // 不再允许交接旧文字绑定。
     }
 }

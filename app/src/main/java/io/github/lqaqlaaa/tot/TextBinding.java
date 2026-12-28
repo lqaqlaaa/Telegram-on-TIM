@@ -1,10 +1,13 @@
 package io.github.lqaqlaaa.tot; // 仅存放本模块对单个文字视图的临时布局。
 
+import android.os.Looper; // 拒绝在非主线程检查或恢复控件。
+import android.os.SystemClock; // 挂窗后的有限复查使用不受系统校时影响的运行时间。
 import android.view.View; // 让绑定的寿命不超过控件本身。
 import java.lang.ref.Reference; // 接收回收队列中已经失效的组件键。
 import java.lang.ref.ReferenceQueue; // 在访问索引时清理失去组件的弱键。
 import java.lang.ref.WeakReference; // 键和值均不通过全局索引保活页面。
 import java.util.HashMap; // 使用与绑定深度相同的组件身份语义，避免不同实例相互覆盖。
+import java.util.function.Consumer; // 复查时传入仍然有效的文字绑定，不捕获消息项。
 
 final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线程读取和还原排版。
     private static final ReferenceQueue<Object> EXPIRED = new ReferenceQueue<>(); // 仅接收正式登记的弱组件键。
@@ -14,6 +17,8 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
     final View text; // 实际提供排版的文字视图。
     final BubblePosition position; // 记录与当前轮廓一致的分组边缘。
     final BubbleLayout box; // 空值仅跟踪宿主视图，非空才按模块内缩计算高度。
+    private final ContentKey key; // 复用正式登记的弱组件键，重绑后旧任务不能操作新快照。
+    private Watch watch; // 只为已接管的普通文字保留本轮可撤销的复查。
     private final Runnable restore; // 只观察原生文字时没有气泡与字号需要撤销。
 
     TextBinding(Object content, View target, View text, BubblePosition position, BubbleLayout box, Runnable restore) { // 主动排版或保留宿主样式都要关联本轮行对象，避免时间与头像丢失。
@@ -24,7 +29,7 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
         this.box = box; // 保存本次布局的绝对尺寸。
         this.restore = restore; // 清理操作随视图回收，不放入全局强引用。
         if (content == null || find(content) != null) throw new IllegalStateException(); // 已有快照必须先还原，不允许覆盖仍在监听的绑定。
-        ContentKey key = new ContentKey(content, EXPIRED); // 正式登记的键在组件被回收后自动进入清理队列。
+        key = new ContentKey(content, EXPIRED); // 正式登记的键在组件被回收后自动进入清理队列。
         try { // 把添加监听和发布索引视作同一次登记。
             target.addOnLayoutChangeListener(this); // 由视图持有绑定，避免弱值在显示途中消失。
             ACTIVE.put(key, new WeakReference<>(this)); // 索引只保留弱值，恢复操作由控件持有。
@@ -55,6 +60,7 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
     static void reset(Object content) { // 在宿主写入下一行数据之前调用。
         TextBinding old = lookup(content, true); // 仅取走当前组件的旧绑定。
         if (old == null) return; // 初次绑定或重复清理无需修改视图。
+        if (old.watch != null) old.watch.stop(old); // 先作废在途任务，再撤销装饰和底图，避免旧回调重新上色。
         try { // 即使宿主控件拒绝移除监听，也不能跳过其余还原。
             old.target.removeOnLayoutChangeListener(old); // 不让旧监听参与恢复时触发的布局。
         } finally { // 行级附加布局使用文字基线，必须先于文字撤回。
@@ -63,6 +69,115 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
             } finally { // 释放行级调整之后再还原本轮文字属性。
                 if (old.restore != null) old.restore.run(); // 仅在本轮实际改过排版时恢复对应属性。
             }
+        }
+    }
+
+    static final class Recovery<T> { // 每轮独立计算检查时刻和恢复基线，不依赖系统控件或消息字段。
+        private static final int[] AT = {120, 520, 1050, 1350, 1800, 2400}; // 在一秒附近加密检查，不随布局或刷新重启。
+        private int cursor; // 指向尚未投递的首个检查时刻。
+        private int remaining = 2; // 即使宿主持续改图，也至多补两次。
+        final T applied; // 仅复用本轮安装的对象，不反复生成新图层。
+        private T original; // 每次真正接管前更新为最新的原生对象。
+
+        Recovery(T original, T applied) { // 初始底图在第一次换图前已经由调用方保存。
+            this.original = original; // 没有后写时沿用最初的原生基线。
+            this.applied = applied; // 用对象身份分辨正常显示和后写底图。
+        }
+
+        long nextDelay(long elapsed) { // 同时只挂一个任务，主线程拥堵时跳过错过的时刻。
+            if (remaining == 0 || elapsed < 0) return -1; // 次数耗尽或时钟异常都终止本轮。
+            while (cursor < AT.length && AT[cursor] <= elapsed) cursor++; // 不把过期检查挤在同一帧执行。
+            return cursor < AT.length ? AT[cursor++] - elapsed : -1; // 最后一次后不再排队。
+        }
+
+        boolean claim(T candidate, T live, boolean current) { // 写入前核对视图仍在显示刚刚通过静态检查的同一对象。
+            if (!current || remaining == 0 || candidate == null || candidate == applied || candidate != live) return false; // 拒绝旧绑定、未变底图及检查期间的再换图。
+            remaining--; // 在可能触发同步重入的界面调用之前消耗一次额度。
+            original = candidate; // 重入解绑也要交还最新原图，而非首次绑定时的旧底。
+            return true; // 仅此分支允许执行一次换图。
+        }
+
+        T original() { // 解绑时动态取值，不能让闭包固定捕获初始背景。
+            return original; // 后续未接管的底图由恢复端的所有权检查保留。
+        }
+    }
+
+    void watch(Recovery<?> recovery, Consumer<TextBinding> probe) { // 仅在底图和行候选交接成功后启动，不从布局事件重新挂起。
+        if (Looper.myLooper() != Looper.getMainLooper() || box == null || watch != null || find(key.get()) != this) return; // 原生观察行和过期绑定不启动。
+        Watch task = new Watch(this, recovery, probe); // 任务不强持有组件或文字绑定。
+        watch = task; // 在添加监听之前发布，登记失败也能按身份取消。
+        try { // 未挂窗时只监听首次挂窗，不把延迟任务放到离窗视图队列。
+            target.addOnAttachStateChangeListener(task); // 正常离窗时立刻撤回尚未执行的检查。
+            if (target.isAttachedToWindow()) task.onViewAttachedToWindow(target); // 已经在屏幕上的换肤从本次交接计时。
+        } catch (RuntimeException | LinkageError ignored) { // 补查不是初次换图成功的前提。
+            task.stop(this); // 取消半登记任务，保留已经生效的样式。
+        }
+    }
+
+    boolean current() { // 只在发现底图变化后核验当前消息和装饰，不在正常滚动中反复查询宿主。
+        if (Looper.myLooper() != Looper.getMainLooper() || watch == null || find(key.get()) != this) return false; // 必须仍由同一组件登记当前绑定。
+        if (!target.isAttachedToWindow() || !text.isAttachedToWindow() || (target != text && text.getParent() != target)) return false; // 拒绝已离窗或正文已经移出原容器的情况。
+        return ChatRows.currentText(this) && watch != null && find(key.get()) == this; // 行核验期间若同步换绑，也不得使用旧快照。
+    }
+
+    private static final class Watch extends WeakReference<TextBinding> implements Runnable, View.OnAttachStateChangeListener { // 主线程队列不通过任务直接保活文字绑定。
+        private final Recovery<?> recovery; // 使用和恢复动作相同的次数及原图记录。
+        private final Consumer<TextBinding> probe; // 仅捕获本轮底图和主题条件，不保存业务行或组件。
+        private long start = -1; // 负值表示尚未收到第一次挂窗。
+
+        Watch(TextBinding binding, Recovery<?> recovery, Consumer<TextBinding> probe) { // 每个成功安装的绑定独占一个回调身份。
+            super(binding); // 控件仍通过原布局监听持有有效绑定。
+            this.recovery = recovery; // 保存本轮的有限检查计划。
+            this.probe = probe; // 保留只修复底图的回调。
+        }
+
+        @Override // 首次挂窗后才开始计算一秒回退窗口。
+        public void onViewAttachedToWindow(View view) { // 同一实例不因重复挂窗通知而重复投递。
+            if (Looper.myLooper() != Looper.getMainLooper() || start >= 0) return; // 只在主线程启动一次。
+            TextBinding binding = get(); // 仅在本次回调期间取得强引用。
+            if (binding == null || binding.watch != this || binding.target != view) return; // 取消后的监听即使已被复制也不能复活。
+            start = SystemClock.uptimeMillis(); // 与视图延迟队列使用相同的时钟。
+            schedule(binding); // 只安排第一个检查点。
+        }
+
+        private void schedule(TextBinding binding) { // 最多保留一次尚未执行的投递。
+            if (binding.watch != this) return; // 换图期间同步重绑时不能续排旧任务。
+            long delay = recovery.nextDelay(SystemClock.uptimeMillis() - start); // 相对首挂时刻计算，避免多次延迟累积。
+            try { // 控件离窗或拒绝投递时直接结束。
+                if (delay > 0 && binding.target.isAttachedToWindow() && binding.target.postDelayed(this, delay)) return; // 只投递到仍在窗口内的原控件。
+            } catch (RuntimeException | LinkageError ignored) { // 异常时不重试投递。
+            }
+            stop(binding); // 额度耗尽、超时或投递失败都解除监听。
+        }
+
+        @Override // 每个检查点只检查本轮快照，不重放绑定或换肤。
+        public void run() { // 界面队列可能在清理前已经取出回调。
+            if (Looper.myLooper() != Looper.getMainLooper()) return; // 异常线程不读弱索引或控件。
+            TextBinding binding = get(); // 被回收后不再创建任务。
+            if (binding == null || binding.watch != this) return; // 已取消的任务不能接触新一轮样式。
+            try { // 失败时终止本轮，避免主线程反复异常。
+                if (binding.target.isAttachedToWindow() && find(binding.key.get()) == binding && SystemClock.uptimeMillis() - start <= 2600) { // 允许末次轻微迟到，长时间挂起后绝不回填。
+                    probe.accept(binding); // 仅发现兼容的原生后写时才申请补图。
+                    schedule(binding); // 补图次数或时刻用完后自动解除。
+                    return; // 正常投递时保持当前监听。
+                }
+            } catch (RuntimeException | LinkageError ignored) { // 兼容性异常不得影响宿主绘制。
+            }
+            stop(binding); // 失去绑定或检查失败时不再投递。
+        }
+
+        @Override // 回收或临时离窗都结束此次有限检查，不在下一次挂窗时复活。
+        public void onViewDetachedFromWindow(View view) { // 不提前撤回正常的行装饰和文字排版。
+            TextBinding binding = get(); // 与当前弱绑定核对离窗通知来源。
+            if (binding != null && binding.target == view) stop(binding); // 仅取消本控件的剩余检查。
+        }
+
+        private void stop(TextBinding binding) { // 重绑、离窗和正常到期使用同一清理路径。
+            if (binding.watch != this) return; // 不能取消随后建立的新任务。
+            binding.watch = null; // 先失效，后续移除失败也不会再补图。
+            clear(); // 解除排队任务对绑定的弱访问。
+            try { binding.target.removeCallbacks(this); } catch (RuntimeException | LinkageError ignored) { /* 取消失败的回调已无法取得绑定。 */ }
+            try { binding.target.removeOnAttachStateChangeListener(this); } catch (RuntimeException | LinkageError ignored) { /* 离窗监听也已失效，不阻断原生恢复。 */ }
         }
     }
 
