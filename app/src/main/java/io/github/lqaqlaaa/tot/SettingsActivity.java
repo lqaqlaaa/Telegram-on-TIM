@@ -7,7 +7,7 @@ import android.graphics.Color; // 设置标题颜色并解析校验过的六位�
 import android.graphics.Typeface; // 区分标题与普通文字。
 import android.graphics.drawable.GradientDrawable; // 绘制预览区及媒体示意块的纯色圆角底。
 import android.os.Build; // 限定系统自动深色开关的可用版本。
-import android.os.Handler; // 将保存结果送回主线程。
+import android.os.Handler; // 将读盘与保存结果送回主线程。
 import android.os.Looper; // 识别宿主界面线程。
 import android.text.Editable; // 接收输入后的完整字段值。
 import android.text.InputType; // 区分颜色键盘与尺寸键盘。
@@ -17,6 +17,7 @@ import android.view.View; // 管理控件状态与宿主窗口的分离事件。
 import android.view.WindowManager; // 处理打开面板时窗口令牌刚失效的情况。
 import android.widget.AdapterView; // 监听主题与时间选项。
 import android.widget.ArrayAdapter; // 用系统布局展示有序选项。
+import android.widget.Button; // 只在对话框显示并取得按钮后控制交互。
 import android.widget.EditText; // 接收颜色和尺寸并定位校验错误。
 import android.widget.LinearLayout; // 从上至下排列设置与预览。
 import android.widget.ScrollView; // 让小屏或大字号下的末项仍可到达。
@@ -26,31 +27,33 @@ import android.widget.TextView; // 展示标签、说明及本地示例。
 import android.widget.Toast; // 只通知仍停留在当前面板的用户。
 import java.lang.ref.WeakReference; // 不让排队的任务持有窗口或控件树。
 import java.util.Locale; // 用固定区域回显十六进制颜色。
-import java.util.concurrent.Executor; // 串行执行同步提交。
-import java.util.concurrent.Executors; // 避免重开面板时并发写入互相覆盖。
+import java.util.concurrent.Executor; // 在界面线程外处理文件读写。
+import java.util.concurrent.Executors; // 让新面板的读取排在此前的保存之后。
 
 final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedListener, View.OnAttachStateChangeListener { // 每个对话框独立持有一份草稿。
     private static final Executor IO = Executors.newSingleThreadExecutor(); // 队列只接收不可变配置和界面弱引用。
     private static final String[] TIMES = {"21:08", "21:08:05", "9:08 PM", "9:08:05 PM", ""}; // 同一示例时刻对应五种格式，末项隐藏时间。
-    private static final String EFFECT = "更改总开关后请重启 TIM；其余设置保存后重新进入会话生效。"; // 区分两种生效时机。
     private final Activity host; // 生命周期只跟随当前 TIM 设置页。
     private final AlertDialog dialog; // 校验和提交时保留当前面板。
     private final Context context; // 统一采用原生日夜对话框样式。
     private final boolean night; // 缓存本次打开时的 TIM 深浅色。
     private final int accent; // 使用经典蓝区分分区标签。
     private final LinearLayout body; // 保存可滚动的表单根布局。
+    private final TextView diskStatus; // 展示最近一次读盘或保存复核结果，不随草稿改变。
     private final Switch enabled; // 总开关关闭时也允许编辑下一次启用的配置。
     private final Spinner theme, clock; // 选项下标直接对应主题与时间编号。
     private final EditText incoming, outgoing, radius, size; // 收发颜色、圆角和统一长边各自独立编辑。
     private final TextView caption; // 说明预览是否有效，不把草稿当作已保存设置。
     private final LinearLayout preview; // 只绘制本地示例，不使用真实消息。
     private boolean binding = true; // 批量回显结束前不读取半成品。
-    private boolean saving; // 阻止重复提交以及回显覆盖后续编辑。
+    private Button resetButton, saveButton; // 显示后取得实际按钮，关闭后不再操作。
+    private boolean pending; // 首次读取或保存期间禁止重置与重复提交。
 
     static void show(Activity host) { // 供 TIM 设置项的点击回调创建原生面板。
         if (host == null) return; // 缺少窗口时不尝试使用应用上下文弹窗。
         if (Looper.myLooper() != Looper.getMainLooper()) { // 非界面线程进入时先切回主线程。
-            host.runOnUiThread(() -> show(host)); // 真正显示前重新判定宿主状态。
+            WeakReference<Activity> owner = new WeakReference<>(host); // 等待主线程时不保活旧窗口。
+            host.runOnUiThread(() -> show(owner.get())); // 主线程重新检查宿主是否仍可用。
             return; // 防止在当前线程再创建一次。
         }
         if (host.isFinishing() || host.isDestroyed()) return; // 不为退出中的页面创建窗口。
@@ -77,12 +80,15 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         title.setBackgroundColor(night ? 0xff242f3d : 0xff517da2); // 用经典蓝标题栏区分宿主设置。
         title.setPadding(dp(18), dp(14), dp(18), dp(14)); // 为标题保留上下留白。
         body.addView(title); // 将模块名置于首行。
+        int note = night ? 0xffbacddd : 0xff526779; // 让启动和磁盘说明在日夜背景下都可读。
+        row(label("本次启动的聊天外观开关：" + (Appearance.startedEnabled() ? "开" : "关"), 14, note)); // 只说明启动选择，不断言绘制效果。
+        diskStatus = label("磁盘：正在读取。", 14, note); // 未收到读盘结果前不展示推测值。
+        row(diskStatus); // 将磁盘状态与下方可编辑的草稿分开。
         enabled = new Switch(context); // 由系统提供点击、滑动及读屏状态。
-        enabled.setText("启用聊天外观"); // 标明总开关影响整个聊天样式。
+        enabled.setText("当前草稿：等待读取"); // 初次读盘前不把控件初值说成用户选择。
         enabled.setSwitchPadding(dp(12)); // 分开文字和滑块。
         enabled.setMinHeight(dp(50)); // 提供整行触摸区域。
         row(enabled); // 放在所有外观选项之前。
-        row(label(EFFECT, 14, night ? 0xffbacddd : 0xff526779)); // 首次打开即可看到生效条件。
         theme = choices("气泡主题", "跟随 TIM 经典", "经典日间", "深色", "日间蓝"); // 下标依次对应主题零至三。
         incoming = field("接收气泡颜色", "留空跟随主题，如 FFFFFF", false); // 空值与纯黑独立表示。
         outgoing = field("发送气泡颜色", "留空跟随主题，如 D9FDD3", false); // 发送侧可独立恢复主题色。
@@ -95,20 +101,32 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         row(preview); // 将预览放在所有可编辑项之后。
         body.setPadding(0, 0, 0, dp(16)); // 让预览与按钮栏保持间距。
         dialog = builder.setView(page).setNegativeButton("关闭", null).setNeutralButton("默认", null).setPositiveButton("保存", null).create(); // 显示后接管默认和保存，避免自动关闭。
-        enabled.setOnCheckedChangeListener((button, checked) -> refresh()); // 关闭时仍保留样式示例并明确状态。
-        bind(Appearance.current()); // 进入时只回显当前配置，不写盘。
+        enabled.setOnCheckedChangeListener((button, checked) -> refreshSwitch()); // 编辑开关只更新草稿说明与预览。
     }
 
     private void open() { // 展示成功后才挂接控件与窗口监听。
         View decor = host.getWindow().getDecorView(); // 监听宿主设置页本身的退出。
         dialog.setOnDismissListener(d -> decor.removeOnAttachStateChangeListener(this)); // 正常关闭后解除宿主对面板的引用。
         dialog.show(); // 创建按钮并取得窗口令牌。
+        resetButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL); // 显示后才能取得默认按钮。
+        saveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE); // 接管保存按钮，防止提交时自动关窗。
+        if (!live() || resetButton == null || saveButton == null) { // 不在残缺或退出中的窗口启动读盘。
+            dialog.dismiss(); // 收起无法安全操作的面板。
+            return; // 不安装监听，也不访问缺失的按钮。
+        }
         decor.addOnAttachStateChangeListener(this); // 旋转或退出导致窗口分离时主动收起对话框。
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> { // 恢复默认只编辑草稿。
+        resetButton.setOnClickListener(v -> { // 恢复默认只编辑草稿。
+            if (pending || !live()) return; // 忽略读写期间及窗口关闭后排队的点击。
             bind(Appearance.defaults()); // 统一从配置契约读取全部默认值。
             notice("已回填默认值，点击保存后写入。"); // 不声称已经持久化。
         });
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> save()); // 校验失败不自动关闭面板。
+        saveButton.setOnClickListener(v -> save()); // 校验失败不自动关闭面板。
+        busy("读取中"); // 按钮已创建，先锁定全部编辑入口再排队。
+        enqueue(new WeakReference<>(this), null); // 每次打开都重新读盘，不使用进程内快照。
+    }
+
+    private boolean live() { // 只在主线程判断回执或点击是否仍属于可操作窗口。
+        return dialog.isShowing() && !host.isFinishing() && !host.isDestroyed(); // 关闭或宿主退出后不再更新面板。
     }
 
     private void bind(Appearance a) { // 打开、恢复默认及保存成功都走同一条回显路径。
@@ -121,7 +139,13 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         radius.setText(Integer.toString(a.radius)); // 以整数 dp 回显半径。
         size.setText(Integer.toString(a.size)); // 保留原始尺寸对应的零值。
         binding = false; // 允许后续手工输入触发预览。
-        refresh(); // 使用完整的表单更新示例。
+        refreshSwitch(); // 即使回填前后开关相同，也要更新文字和预览。
+    }
+
+    private void refreshSwitch() { // 开关草稿独立于启动选择与最近的磁盘状态。
+        if (binding) return; // 等待整份配置回填完毕。
+        enabled.setText(enabled.isChecked() ? "当前草稿：聊天外观开启" : "当前草稿：聊天外观关闭"); // 明示待提交的开关值。
+        refresh(); // 同步预览，不触发写盘。
     }
 
     private static String hex(int color) { // 区分透明哨兵与不透明黑色。
@@ -203,40 +227,63 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         preview.addView(view, params); // 仅添加到本面板的预览区。
     }
 
-    private void save() { // 主线程完成校验和快照，后台只执行同步写入。
-        if (saving) return; // 连续点击不重复入队。
+    private void save() { // 在主线程校验并冻结完整草稿。
+        if (pending || !live()) return; // 读取未完成、重复提交或窗口退出时不写盘。
         Appearance value = draft(true); // 保存前定位第一个错误字段。
         if (value == null) return; // 失败不更改任何配置。
-        busy(true); // 冻结本次草稿，避免旧回执覆盖新输入。
-        WeakReference<SettingsActivity> target = new WeakReference<>(this); // 回调不强持面板。
-        WeakReference<Activity> owner = new WeakReference<>(host); // 排队时不延长宿主生命周期。
-        IO.execute(() -> { // 仅捕获两份弱引用及不可变值。
-            boolean ok = commit(owner.get(), value); // 在工作线程等待真实保存结果。
-            new Handler(Looper.getMainLooper()).post(() -> { // 控件更新只回到主线程执行。
-                SettingsActivity panel = target.get(); // 到交付时才取面板。
-                if (panel == null || !panel.dialog.isShowing() || panel.host.isFinishing() || panel.host.isDestroyed()) return; // 已关闭或重建的窗口不接收通知。
-                panel.busy(false); // 成功和失败均恢复操作能力。
-                if (ok) panel.bind(value); // 仅回显获确认的快照，失败保留原输入供重试。
-                panel.notice(ok ? "已保存。" + EFFECT : "保存失败，请检查存储空间后重试。"); // 不把写盘结果说成会话已刷新。
+        busy("保存中"); // 复核完成前禁止编辑，仍允许关闭面板。
+        diskStatus.setText("磁盘：正在保存并复核。"); // 不把上次的磁盘状态误当作本次结果。
+        enqueue(new WeakReference<>(this), value); // 写入不依赖宿主窗口是否继续存活。
+    }
+
+    private static void enqueue(WeakReference<SettingsActivity> target, Appearance value) { // 空快照仅表示打开面板时读盘。
+        IO.execute(() -> { // 静态入口只捕获面板弱引用和不可变草稿，读写共用串行队列。
+            boolean writing = value != null; // 区分首次读取与主动保存。
+            if (writing) logSave("开始写入并复核。"); // 即使面板随后关闭，也能定位保存起点。
+            AppearanceStore.Result r = access(value); // 在工作线程等待读盘或保存复核结束。
+            String detail = r != null ? r.description() : (writing ? "无法确认保存结果。" : "读取失败，草稿暂用默认值。"); // 异常时仅使用固定说明。
+            if (writing) logSave("结果：" + detail); // 在窗口判活前记录结果，不拼接原值或异常。
+            new Handler(Looper.getMainLooper()).post(() -> { // 仅在主线程访问窗口与控件。
+                SettingsActivity panel = target.get(); // 到回执交付时才尝试取得面板。
+                if (panel == null || !panel.live()) return; // 旧窗口关闭后不回绑、不弹提示。
+                panel.complete(writing, r, detail); // 只向发起本次操作的面板交付。
             });
         });
     }
 
-    private static boolean commit(Activity host, Appearance value) { // 静态方法只在提交期间借用宿主。
-        if (host == null) return false; // 窗口已回收时不再启动写入。
-        try { // 将存储异常隔离在工作线程内。
-            return value.save(host); // 同步布尔值是唯一成功依据。
-        } catch (RuntimeException failed) { // 宿主偏好不可用时仍需解除忙碌状态。
-            return false; // 不向界面泄露异常细节或偏好内容。
+    private static AppearanceStore.Result access(Appearance value) { // 不传入宿主，读写使用同一存储入口。
+        try { // 正常读写失败由存储层返回带原因的非空结果。
+            return value == null ? Appearance.disk() : value.save(); // 打开时重读，保存时等待正式文件复核。
+        } catch (RuntimeException | LinkageError failure) { // 意外异常也要让主线程解除锁定。
+            return null; // 仅表示未取得结果，不构造虚假的成功回执。
         }
     }
 
-    private void busy(boolean active) { // 保存时暂时锁住表单，仍允许关闭对话框。
-        saving = active; // 记住是否已有提交在途。
-        for (View view : new View[]{enabled, theme, incoming, outgoing, radius, clock, size, dialog.getButton(AlertDialog.BUTTON_NEUTRAL), dialog.getButton(AlertDialog.BUTTON_POSITIVE)}) { // 覆盖全部能改变草稿的入口。
-            view.setEnabled(!active); // 恢复编辑后可再次校验或提交。
+    private static void logSave(String stage) { // 只接收固定阶段与存储层的中文说明。
+        try { // 日志通道不参与保存成功判定。
+            TotEntry.log("外观保存：" + stage); // 不记录输入内容、文件路径或异常对象。
+        } catch (RuntimeException | LinkageError unavailable) { // 隔离宿主日志通道不可用的情况。
+            return; // 日志失败不阻断实际写入或界面回执。
         }
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setText(active ? "保存中" : "保存"); // 让等待状态可见。
+    }
+
+    private void complete(boolean writing, AppearanceStore.Result r, String detail) { // 在原窗口内区分初读、保存成功与保存失败。
+        boolean verified = r != null && r.verified(); // 只有正式文件完整复核通过才确认保存。
+        String hint = ""; // 未复核或开关未变时不提示重启。
+        if (verified && r.value.enabled != Appearance.startedEnabled()) hint = "请完全结束 TIM 后重启。"; // 只比较磁盘值与本次启动选择。
+        else if (writing && verified && r.value.enabled) hint = "重新进入会话可查看样式。"; // 已开启且开关未变时仅说明样式查看方式。
+        diskStatus.setText("磁盘：" + detail + hint); // 保留来源或失败原因，不用草稿代替磁盘值。
+        if (!writing || verified) bind(r == null ? Appearance.defaults() : r.value); // 初读采用返回值，保存失败则完整保留输入。
+        busy(null); // 回显完成后才允许编辑和重试。
+        if (writing) notice(verified ? "已保存。" + hint : "未能确认保存，当前草稿已保留。"); // 仅复核通过才报告已保存。
+    }
+
+    private void busy(String progress) { // 非空文字表示正在读盘或保存，关闭按钮始终可用。
+        pending = progress != null; // 同步拦截已排队的重复点击。
+        for (View view : new View[]{enabled, theme, incoming, outgoing, radius, clock, size, resetButton, saveButton}) { // 覆盖所有可修改或提交草稿的控件。
+            view.setEnabled(!pending); // 读写未完成时禁止操作。
+        }
+        saveButton.setText(pending ? progress : "保存"); // 在已显示的按钮上区分读取、保存和待提交。
     }
 
     private void notice(String message) { // 只发送当前操作的短暂反馈。

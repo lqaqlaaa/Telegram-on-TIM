@@ -5,6 +5,7 @@ import android.content.Context; // 匹配应用上下文与气泡工厂使用的
 import android.content.pm.PackageInfo; // 读取当前宿主自己的公开版本信息。
 import android.graphics.drawable.Drawable; // 在注册前核对两个工厂的返回类型。
 import android.os.Build; // 兼容 Android 8 的旧版本号和 Android 9 起的长版本号。
+import java.io.File; // 仅在宿主主进程启动时选定模块的私有配置位置。
 import java.lang.reflect.Method; // 只匹配已确认的两个绘制接口，不扫描业务对象。
 import java.util.concurrent.atomic.AtomicBoolean; // 防止重复上下文初始化导致多次注册。
 import de.robv.android.xposed.IXposedHookLoadPackage; // 使用兼容传统模块的包加载契约。
@@ -44,6 +45,15 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         }
     }
 
+    private static File appearanceFile(Application app) { // 统一由已确认的宿主 Application 解析私有文件位置。
+        try { // 目录暂不可用时不能阻止设置入口出现。
+            File dir = app.getNoBackupFilesDir(); // 使用 TIM 自己的持久私有目录，不随缓存清理或备份迁移。
+            return dir == null ? null : new File(dir, TotConfig.PREFS + ".bin"); // 目录不可用时不拼相对路径，不回落到其他位置。
+        } catch (RuntimeException unavailable) { // 宿主目录访问异常交给配置状态统一说明。
+            return null; // 保持默认关闭，不能宣称已读取或保存。
+        }
+    }
+
     private static void install(Application app) throws Exception { // 校验安装版本后再解析 UI 工厂。
         PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(), 0); // 仅查询宿主自己的版本，不枚举已安装应用。
         long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode; // 旧系统不调用尚不存在的长版本 API。
@@ -53,17 +63,19 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         }
         ClassLoader loader = app.getClassLoader(); // 通过宿主的类加载器解析绘制参数。
         HostPalette.install(loader); // 先解析 TIM 自己的主题开关，确保工厂和正文使用同一信号。
-        Appearance.load(app); // 在主进程读取一次外观，聊天列表只使用内存快照。
+        AppearanceStore.Result initial = Appearance.start(appearanceFile(app), () -> app.getSharedPreferences(TotConfig.PREFS, Context.MODE_PRIVATE).getAll()); // 只在新文件缺失时借宿主应用读取旧模块偏好。
+        log("0.3.1 启动读取：" + initial.description()); // 给出文件、旧值、缺失或故障的区别，不打印私有路径。
         try { // 入口注册与聊天开关无关，否则关闭后无法再开启。
             SettingsHook.install(app); // 仅在受支持的 TIM 内插入外观入口，不启动外部 Activity。
         } catch (Exception | LinkageError failure) { // 无法装配入口时不接管聊天，防止设置失联后无法关闭。
             log("TIM 设置入口注册失败，保留原生聊天：" + failure.getClass().getSimpleName()); // 仅说明失败阶段和类别。
             return; // 不继续安装可能无法配置的聊天样式。
         }
-        if (!Appearance.current().enabled) { // 关闭状态仍允许进入设置。
-            log("聊天外观已关闭，可到 TIM 设置开启 TOT 并完全重启 TIM。"); // 明确说明下一步，不误报加载失败。
+        if (!Appearance.startedEnabled()) { // 仅按这次启动读到的状态安装聊天回调，关闭时仍可进入设置。
+            log("本次启动总开关关闭，未安装聊天外观。请在 TIM 设置中查看保存状态。"); // 不把读取异常误说成用户主动关闭。
             return; // 保留原生聊天布局。
         }
+        log("本次启动总开关开启，开始安装聊天外观。"); // 已经通过开关判断，不等同于绘制成功。
         Class<?> owner = loader.loadClass("com.tencent.mobileqq.aio.utils.ai"); // 仅匹配本版已核实的气泡图形工厂。
         Class<?> style = loader.loadClass("com.tencent.mobileqq.aio.msglist.holder.skin.TimBubbleStyle"); // 校验样式类型，不读取消息数据。
         try { // 普通文字绑定与工厂分开安装，某个入口不可用时仍保留另一条路径。

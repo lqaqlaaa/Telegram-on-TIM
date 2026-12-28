@@ -1,10 +1,13 @@
 package io.github.lqaqlaaa.tot; // 让设置面板和绘制回调共用同一份不可变快照。
 
-import android.content.Context; // 只使用已经确认的 TIM 主进程上下文。
-import android.content.SharedPreferences; // 在 TIM 沙箱内单独存储模块外观，不依赖共享文件权限。
+import java.io.File; // 由启动入口传入固定文件，不依赖宿主 Activity。
+import java.util.Map; // 用普通键值表示只读的旧版外观快照。
+import java.util.function.Supplier; // 只有缺少新记录才获取旧值，独立 JVM 可使用相同入口。
 
 final class Appearance { // 不保留页面、账号或任何聊天内容。
     private static volatile Appearance active = defaults(); // 一次替换全部字段，避免绘制读到一半新一半旧的配置。
+    private static volatile boolean bootEnabled; // 启动决策独立于本次运行中随后保存的开关。
+    private static AppearanceStore store = new AppearanceStore(null, null); // 绑定前明确不可用，读写均由类锁串行化。
     final boolean enabled; // 总开关在下次启动决定是否安装聊天回调。
     final int theme; // 0 跟随、1 经典、2 深蓝、3 日间蓝。
     final int incoming, outgoing; // 两侧独立覆盖，零代表使用所选主题。
@@ -41,43 +44,27 @@ final class Appearance { // 不保留页面、账号或任何聊天内容。
         return BubbleTheme.color(sent, theme == 2 || (theme == 0 && hostNight)); // 只有跟随模式读取 TIM 的明暗选择。
     }
 
-    private static SharedPreferences store(Context context) { // 限定键空间，不读写宿主原有设置。
-        return context.getSharedPreferences(TotConfig.PREFS, Context.MODE_PRIVATE); // 不导出模块配置，也不保留传入页面。
+    static synchronized AppearanceStore.Result start(File file, Supplier<Map<String, ?>> legacy) { // 由主进程入口绑定唯一位置并冷读，测试走同一路径。
+        store = new AppearanceStore(file, legacy); // 只在启动时选择文件，不因窗口或编辑页面变化而切换。
+        AppearanceStore.Result initial = store.read(); // 完整解码后才发布，错误状态同时留给运行日志。
+        active = initial.value; // 冷启动时按存储结果初始化快照，失败则退回默认值。
+        bootEnabled = initial.value.enabled; // 固定这一进程安装聊天回调的依据。
+        return initial; // 供入口说明实际读取来源和是否启用。
     }
 
-    static void load(Context context) { // 仅在宿主初始化时加载一次持久值。
-        try { // 设置损坏时仍须保留恢复默认值的入口。
-            SharedPreferences p = store(context); // 所有字段来自同一专用文件。
-            boolean on = p.getBoolean(TotConfig.ENABLED, false); // 不继承旧模块应用的跨进程开关。
-            int theme = p.getInt("theme", 0); // 缺失时跟随宿主。
-            int incoming = p.getInt("incoming", 0); // 缺失时使用接收预设。
-            int outgoing = p.getInt("outgoing", 0); // 缺失时使用发送预设。
-            int radius = p.getInt("radius", 12); // 读取与密度无关的圆角。
-            int clock = p.getInt("clock", 0); // 用格式编号而非任意格式表达式。
-            active = new Appearance(on, theme, incoming, outgoing, radius, clock, p.getInt("size", 144)); // 最后合并媒体长边后发布完整快照。
-        } catch (RuntimeException failure) { // 包括值类型不符和存储暂不可用。
-            active = defaults(); // 在设置可重新保存前不接管宿主绘制。
-            TotEntry.log("外观读取失败，已关闭聊天改动；请到 TIM 设置重新保存。"); // 不记录外观内容或异常详情。
-        }
+    static boolean startedEnabled() { // 面板与安装分支共用本次启动时的开关。
+        return bootEnabled; // 后续保存只会改变下次启动的决定。
     }
 
-    boolean save(Context host) { // 在面板后台线程提交并向界面返回真实写入结果。
-        synchronized (Appearance.class) { // 不允许并发保存倒序发布旧快照。
-            try { // 只有成功落盘才更新聊天界面使用的值。
-                SharedPreferences.Editor edit = store(host).edit(); // 所有选项作为一批更新，保留其他键。
-                edit.putBoolean(TotConfig.ENABLED, enabled); // 下一次 TIM 启动采用该开关。
-                edit.putInt("theme", theme); // 保存主题编号。
-                edit.putInt("incoming", incoming); // 保存接收侧覆盖或跟随标志。
-                edit.putInt("outgoing", outgoing); // 保存发送侧覆盖或跟随标志。
-                edit.putInt("radius", radius); // 保留 0 dp 直角选项。
-                edit.putInt("clock", clock); // 保存时间格式或隐藏选项。
-                edit.putInt("size", size); // 保存统一长边或关闭尺寸调整。
-                if (!edit.commit()) return false; // 后台等待磁盘结果，不能把写入请求当作保存成功。
-                active = this; // 后续重新绑定直接取新快照。
-                return true; // 通知面板按保存结果回显。
-            } catch (RuntimeException failure) { // 应对宿主存储不可写等异常。
-                return false; // 保留上一份仍可使用的内存快照。
-            }
+    static synchronized AppearanceStore.Result disk() { // 打开面板时从后台串行重新读取，避免读到替换中的半成品。
+        return store.read(); // 不信任内存回显，也不让读盘错误改动运行中的聊天状态。
+    }
+
+    AppearanceStore.Result save() { // 提交只需要表单冻结后的七项值，不再借用 Activity。
+        synchronized (Appearance.class) { // 写入、重开、校验、发布必须在同一临界区内完成。
+            AppearanceStore.Result saved = store.write(this); // 等待正式文件重新读回并与请求逐项比较。
+            if (saved.verified()) active = saved.value; // 只发布已核对的独立快照，失败不改变原内存配置。
+            return saved; // 界面按真实结果回填或保留失败草稿。
         }
     }
 }
