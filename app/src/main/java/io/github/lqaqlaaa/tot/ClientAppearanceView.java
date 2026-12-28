@@ -171,7 +171,7 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
         LinearLayout item = new LinearLayout(getContext()); // 使用两段能换行的系统文字排版。
         item.setGravity(Gravity.CENTER_VERTICAL); // 允许文字换行时仍垂直居中。
         bind(item, palette.surface, enabled, press); // 设置存储未就绪时不会开启编辑弹窗。
-        item.setMinHeight(dp(48)); // 确保窄行仍有足够点击面积。
+        item.setMinimumHeight(dp(48)); // 用 View 的最小高度为整个设置行保留 48dp 点击区域。
         item.setPadding(dp(16), dp(8), dp(16), dp(8)); // 让文字与行边缘保持距离。
         item.addView(text(name, 16, palette.text), new LayoutParams(0, -2, 1f)); // 名称与数值各留可换行的空间。
         TextView detail = text(value, 14, palette.secondary); // 次级字体展示模式、颜色或状态。
