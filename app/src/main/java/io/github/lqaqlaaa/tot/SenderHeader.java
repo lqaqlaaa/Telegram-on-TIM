@@ -466,7 +466,10 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         });
         if (watched != null) undo(() -> watched.requestLayout()); // 让原生横排按权重和方向重测隐藏期间单独排版的标签。
         undo(() -> { // 原始隐身状态不能被主动唤醒。
-            if (frame.getParent() == row && frame.getVisibility() == View.GONE && nativeVisibility != View.GONE) frame.setVisibility(nativeVisibility); // 宿主已经自行显示或移走槽时不覆盖。
+            if (frame.getParent() == row && frame.getVisibility() == View.GONE) { // 仅恢复仍在原行且仍收起的昵称槽，不覆盖宿主已接管的状态。
+                if (nativeVisibility == View.VISIBLE) frame.setVisibility(View.VISIBLE); // 原先可见时恢复显示，明确传入可见性常量。
+                else if (nativeVisibility == View.INVISIBLE) frame.setVisibility(View.INVISIBLE); // 原先隐身时只恢复占位，原为 GONE 或无效值均不写入。
+            }
         });
         nativeVisibility = appliedTop = appliedHeight = appliedWidth = -1; // 清空本次写值标记，重复撤销不再接触宿主。
     }

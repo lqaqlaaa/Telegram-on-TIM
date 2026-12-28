@@ -17,7 +17,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
     private static volatile ChatRows installed; // 供普通文字的单独换肤回调查找已就绪的适配器。
     private final WeakHashMap<View, WeakReference<Object>> holders = new WeakHashMap<>(); // 不缓存消息项，弱引用只用于确认现有行的归属。
     private final WeakHashMap<View, WeakReference<Object>> items = new WeakHashMap<>(); // 仅以弱引用核对本次绑定的对象身份，持有者提前换项也不能沿用旧昵称。
-    private final WeakHashMap<TextBinding, Boolean> pendingText = new WeakHashMap<>(); // 只登记有补查的文字绑定，正文先解绑时可令下一帧的弱引用失效。
+    private final PendingBindings<View, TextBinding> pendingText = new PendingBindings<>(); // 以行和本轮票据交接尚未挂入的正文，避免旧回调取走新候选。
     private final WeakHashMap<View, WeakReference<View>> confirmed = new WeakHashMap<>(); // 仅为同轮换肤保留已确认昵称控件的弱引用，不保存名字或行数据。
     private final Method root, current, component; // 分别取得行根、当次已绑定项和内容组件。
     private final Method self, group; // 保留 TIM 的方向和分组判断，不重建发送者关系。
@@ -95,9 +95,10 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         try { // 同一消息的局部载荷可能不再次调用正文的绑定函数。
             TextBinding old = RowDecor.previous(view); // 仅保留已登记的文字控件，不缓存消息。
             WeakReference<Object> prior = holders.get(view); // 核实旧行根绑定的真实持有者。
+            TextBinding waiting = prior == null ? null : pendingText.take(view, prior); // 先收回上一轮候选，换项时下方身份核对会直接丢弃它。
             WeakReference<Object> previous = items.get(view); // 同一持有者可能先切换当前项，再执行整行回调。
             if (prior != null && prior.get() == param.thisObject && param.args[1] != null && previous != null && previous.get() == param.args[1] && current.invoke(param.thisObject) == param.args[1]) { // 仅局部更新可延续原有控件信号。
-                frame.text = old; // 复用仍有效的文字绑定，不读取任何消息内容。
+                frame.text = old != null ? old : waiting; // 相同持有者和消息才可交接，已经挂入的正文优先。
                 frame.sameName = confirmed.get(view); // 保留弱控件身份，不保存名称，换人时不走此分支。
             }
         } catch (Exception | LinkageError error) { // 未初始化的消息项不能参与局部复用。
@@ -173,7 +174,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
     static void resetText(TextBinding old) { // 先解除依附于文字控件的装饰再恢复原生文字。
         ChatRows adapter = installed; // 安装失败时不会有行级装饰。
         if (adapter == null || old == null) return; // 忽略无效或尚未发生的绑定。
-        adapter.pendingText.remove(old); // 即使待挂正文暂未入树，也不能在恢复原样后重新挂上过期装饰。
+        adapter.pendingText.cancel(old); // 正文换肤或解绑时按绑定对象撤销，不影响同一行的新正文。
         for (Frame f = adapter.top; f != null; f = f.previous) { // 同步清除嵌套栈中已失效的候选控件。
             if (f.text == old) f.text = null; // 新正文若被跳过，不能重新挂回旧样式。
         }
@@ -242,8 +243,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         boolean geometry = target == null || target == view || !contains(view, target); // 业务控件未确认时只借用真实气泡槽的几何。
         if (geometry) { // 不再因为未知卡片而让整个连续头像组在这里断开。
             target = outgoing ? null : shell(view); // 发送侧不需要只为头像创建几何装饰。
-            boolean pending = content == null || plain || target == null || target.getVisibility() != View.VISIBLE || target.getHeight() == 0; // 冷启动和异步组件有界补查，不在每一帧扫描。
-            if (retries > 0 && pending) retry(view, item, fresh, deferred, retries - 1); // 次数只减不增，复用时旧票据自动失效。
+            if (retries > 0) retry(view, item, fresh, deferred, retries - 1); // 外槽已有高度也不代表媒体已挂入，所有仅几何分支最多补查两帧。
             if (target == null) { // 不对尚未挂载的视图或整行强画任何标记。
                 if (retries == 0) once(32, "未确认当前消息主体或气泡槽，保留 TIM 原生显示。"); // 日志不含消息和身份。
                 return; // 等待宿主下次真实绑定。
@@ -281,12 +281,11 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         if (ticket == null) return; // 行已解绑，不再排队。
         WeakReference<Object> expected = new WeakReference<>(item); // 对同一持有者内部换项也要拒绝旧任务。
         WeakReference<View> name = new WeakReference<>(fresh); // 不捕获昵称内容。
-        WeakReference<TextBinding> text = new WeakReference<>(deferred); // 等待正文挂入时不延长正文及其窗口寿命。
-        if (deferred != null) pendingText.put(deferred, Boolean.TRUE); // resetText 可在下一帧之前撤销此候选。
+        if (deferred != null) pendingText.put(view, ticket, deferred); // 先按当前票据登记，局部重绑或下一帧只有一方能领走。
         view.postOnAnimation(() -> { // 未挂窗行在挂窗后才执行复查。
-            TextBinding late = text.get(); // 挂窗后只复查这次绑定提供的控件。
-            if (late != null && pendingText.remove(late) == null) late = null; // 原绑定若已撤销，仅重查媒体或头像几何。
-            if (holders.get(view) != ticket || !view.isAttachedToWindow() || RowDecor.previous(view) != null) return; // 新文字已到、复用或退场时不再拆装。
+            if (holders.get(view) != ticket) return; // 先拒绝旧任务，不能动新轮次的候选。
+            TextBinding late = pendingText.take(view, ticket); // 仅领取本轮仍未解绑的正文，已撤销则只补查媒体等其他主体。
+            if (!view.isAttachedToWindow() || RowDecor.previous(view) != null) return; // 已离窗或已有新正文时不覆盖现有装饰。
             Object owner = ticket.get(); // 弱引用失效不尝试重新创建持有者。
             try { // 反射异常不能打断主线程布局。
                 if (owner == null || root.invoke(owner) != view) return; // 再次确认模板所有权。
