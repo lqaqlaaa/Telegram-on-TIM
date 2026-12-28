@@ -1,6 +1,7 @@
 package io.github.lqaqlaaa.tot; // 与生产存储同包，直接检查真实的启动、保存和重读入口。
 
 import java.io.File; // 用文件绝对路径在独立进程间指定同一个正式配置。
+import java.nio.charset.StandardCharsets; // 明确使用子进程的 UTF-8 编码，避开局部变量 java 对包名的遮蔽。
 import java.nio.file.Files; // 读写测试目录内的实际字节，模拟截断、损坏与外部替换。
 import java.util.Arrays; // 从真实保存结果截去尾字节，避免硬编码存储长度。
 import java.util.HashMap; // 为每次旧配置故障注入分配独立的可变副本。
@@ -97,7 +98,7 @@ public final class AppearancePersistenceTest { // 让 JUnit 调度测试，另�
         Process child = builder.redirectErrorStream(true).redirectOutput(output).start(); // 合并标准错误，保留失败位置供父测试诊断。
         try { // 无论断言失败还是等待被中断，都要回收子进程。
             assertTrue(stage + " 子进程超时", child.waitFor(20, TimeUnit.SECONDS)); // 未按时退出即失败，不能继续下一阶段。
-            String text = Files.readString(output.toPath()); // 进程退出后再读取完整输出，避免漏掉最后的异常。
+            String text = new String(Files.readAllBytes(output.toPath()), StandardCharsets.UTF_8); // 进程退出后完整读取输出并按 UTF-8 解码，避免依赖单测编译环境缺少的读取接口。
             assertEquals(stage + " 子进程失败：" + text, 0, child.exitValue()); // 传播子进程断言、类加载和启动错误。
             assertTrue(stage + " 未完成断言：" + text, text.lines().anyMatch(("DONE:" + stage)::equals)); // 即便提前以零退出，也不能视为已完成。
         } finally { // 只处理仍在运行的进程，正常退出无需发出终止请求。
@@ -219,5 +220,22 @@ public final class AppearancePersistenceTest { // 让 JUnit 调度测试，另�
         checked(UNAVAILABLE, OFF.save()); // 无路径时不能误写到上次使用的文件。
         state(BASE, false); // 未核验的关闭配置不能发布其余六项。
         noLegacy(file, FILE, ON); // 恢复原绑定后仍须读到未被覆盖的旧文件。
+    }
+
+    @Test public void mismatchedReadbackDoesNotPublish() { // 用路径替身模拟写后读到另一份有效配置，不代表真机故障复现。
+        File control = new File(temp.getRoot(), "size-control.bin").getAbsoluteFile(); // 在本例目录中单独保存对照文件，不提前创建正式目标。
+        Appearance differentSize = new Appearance(ON.enabled, ON.theme, ON.incoming, ON.outgoing, ON.radius, ON.clock, 72); // 只把开启配置的长边从 240 改为合法的 72。
+        boot(control, MISSING, BASE, Map.of(), 1); // 先将生产存储绑定到尚不存在的对照文件。
+        save(control, differentSize, false); // 用生产写入与重读流程确认对照文件的七项都有效。
+        File redirected = new File(target().getAbsolutePath()) { // 仅替换测试中的路径选择，不替换生产编解码、落盘或比较逻辑。
+            @Override public java.nio.file.Path toPath() { // 依靠真实目标是否已经落盘切换路径，而非假定调用次数。
+                return super.isFile() ? control.toPath() : super.toPath(); // 移动前返回原路径，移动成功后将回读指向仅尺寸不同的对照文件。
+            }
+        };
+        boot(redirected, MISSING, BASE, Map.of(), 1); // 重新绑定到空目标，重置对照配置留下的内存和启动门控。
+        checked(VERIFY_FAILED, ON.save()); // 即使回读文件完整且开关相同，尺寸不一致也必须拒绝确认保存。
+        state(BASE, false); // 验证失败不得发布请求值或对照值，也不得改变本次门控。
+        same(differentSize, checked(FILE, Appearance.disk())); // 证实替身回读的是有效对照值，排除文件损坏或读取失败造成的误判。
+        noLegacy(target(), FILE, ON); // 解绑替身并用普通路径重新启动，确认原目标确实已经写入开启值。
     }
 }
