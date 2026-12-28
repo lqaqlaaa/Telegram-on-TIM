@@ -33,7 +33,8 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         final Frame previous; // 嵌套绑定返回后恢复外层收集目标。
         WeakReference<Object> expected; // 仅同步回调期间按引用匹配，不强持有或复制消息数据。
         WeakReference<View> sameName; // 仅在同持有者、同一消息的局部重绑中延续已证实的控件身份。
-        SenderHeader.Probe probe; // 仅在原生本轮绑定期间核对昵称控件是否刚被填充，不复制名称。
+        boolean initialName; // 只有原持有者成功报告空项、无旧行登记且为接收侧，才允许补认首次昵称。
+        SenderHeader.Probe probe; // 重绑时只采信原生本轮改写或同步填入。
         TextBinding text; // 仅接收本次普通文字回调交付的排版快照。
 
         Frame(View root, Frame previous, Object item) { // 不持有原始参数数组或强消息引用。
@@ -101,13 +102,18 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
     @Override // 在原生组件复用现有控件之前撤销本模块上次写入。
     protected void beforeHookedMethod(MethodHookParam param) { // 建立本行独立候选槽并清除旧装饰。
         if (Looper.myLooper() != Looper.getMainLooper()) return; // 后台测量不参与界面变更。
-        View view = null; // 即使没有可用行根也保留成对的入栈和出栈。
+        Frame frame = null; // 只有初始查询成功时才允许用宿主空项判断首次绑定。
+        View view = null; // 首次回调可以尚未创建行根。
         try { // 保护宿主模板未初始化的边界。
-            view = (View) root.invoke(param.thisObject); // 只查询既有行根，不把旧消息当成本次数据。
+            view = (View) root.invoke(param.thisObject); // 即便返回空，也要区分真正的空根与查询异常。
+            frame = new Frame(view, top, param.args[1]); // 保存宿主确实返回的行根。
+            if (param.args[1] != null && (view == null || (!holders.containsKey(view) && !items.containsKey(view)))) { // 任何旧行登记都禁止认领非空现值。
+                frame.initialName = !(boolean) self.invoke(param.args[1]) && current.invoke(param.thisObject) == null; // 查询失败不会落入首次路径。
+            }
         } catch (Exception | LinkageError error) { // 单行查询失败不阻断宿主绑定。
             problem(error); // 首次记录错误类别。
         }
-        Frame frame = new Frame(view, top, param.args[1]); // 只在同步回调范围内收集当前文字控件。
+        if (frame == null) frame = new Frame(view, top, param.args[1]); // 前置查询异常仍与后置成对，但不认领未知旧昵称。
         top = frame; // 内层行拥有独立的候选位置。
         if (view == null) return; // 未创建行根不触碰任何控件。
         try { // 同一消息的局部载荷可能不再次调用正文的绑定函数。
@@ -152,10 +158,14 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
             View row = (View) root.invoke(param.thisObject); // 首次进入时行根可能在原生绑定内部才创建，返回后再取一次。
             if (row == null || (frame.root != null && row != frame.root) || current.invoke(param.thisObject) != param.args[1]) return; // 已换行或换项不允许沿用该次快照。
             if (frame.root == null) { // 只有起初无根且现在属于本项的模板才走初建路径。
-                if (holders.containsKey(row)) return; // 不接管另一轮已经登记的行，也不借它的昵称。
+                if (holders.containsKey(row) || items.containsKey(row)) return; // 已经交给其他绑定的行不能补认现值。
                 once(256, "已在首次绑定返回时补获行根，继续装配本行样式。"); // 仅记录首个真实命中。
             }
-            Ticket ticket = new Ticket(param.thisObject); // 每轮创建独立持有者票据，既不保活模板也不保活窗口。
+            if (frame.initialName && fresh == null && !holders.containsKey(row) && !items.containsKey(row)) { // 新行根和预先创建的空行根均须接收侧首次绑定证明。
+                fresh = SenderHeader.initial(row); // 只读取唯一、可见、首次交付的主标签，群首条件仍由渲染端决定。
+                if (root.invoke(param.thisObject) != row || current.invoke(param.thisObject) != param.args[1] || holders.containsKey(row) || items.containsKey(row)) return; // 期间发生重入则不覆盖新行登记。
+            }
+            Ticket ticket = new Ticket(param.thisObject, row); // 票据只弱引用模板和原行，供同窗恢复时核验。
             Ticket displaced = holders.put(row, ticket); // 同步嵌套回调也要摘掉被覆盖的监听。
             if (displaced != null) displaced.remove(row); // 不让一次局部更新累积多个唤醒者。
             row.addOnLayoutChangeListener(ticket); // 主体暂时移出后即使不再触发完整绑定也能认领。
@@ -360,18 +370,34 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         WeakReference<Object> expected = items.get(view); // 对照行级实际消息对象，不保存消息字段。
         if (ticket == null || ticket.get() != holder || expected == null || expected.get() != item) return; // 不能用旧渲染覆盖新项。
         RowDecor.bind(view, target, binding, groupHead, groupHead ? fresh : null, position, outgoing, seconds, file, geometry); // 视图定位与异常隔离由各装饰独立负责。
-        if (!geometry && holders.get(view) == ticket && RowDecor.ready(view)) ticket.bound = true; // 只给实际出现过主体的行开启回归检查。
+        if (!geometry && holders.get(view) == ticket && RowDecor.ready(view)) { // 只登记实际装配成功的主体。
+            ticket.bound = true; // 同一行下次失去主体时允许一次恢复检查。
+            ticket.track(binding == null ? target : binding.text); // 文字监听真正的正文，图片监听自身，以捕捉同尺寸重挂。
+        }
         once(8, "已进入聊天行装饰流程；实际时间绘制、媒体和头像状态见各项诊断。"); // 不冒充真机显示结果。
     }
 
     private final class Ticket extends WeakReference<Object> implements View.OnLayoutChangeListener, View.OnAttachStateChangeListener { // 跨越短暂离窗，索引不强持有行、模板或消息。
         boolean bound; // 初始未命中的卡片不会因每次布局重新启动有限重试。
 
-        Ticket(Object owner) { // 一次整行绑定仅创建一张票据。
+        private final WeakReference<View> row; // 不让子控件的临时监听强持有原行。
+        private WeakReference<View> endpoint; // 真实主体可能单独进入预览再回到原窗口。
+
+        Ticket(Object owner, View rootView) { // 持有者和行根必须同时匹配才能恢复。
             super(owner); // 对持有者仍采用原有的弱引用语义。
+            row = new WeakReference<>(rootView); // 确保回收的聊天行不被监听延长生命。
+        }
+
+        void track(View next) { // 记录最近一次实际装配的最内层正文或媒体控件。
+            View previous = endpoint == null ? null : endpoint.get(); // 不依赖旧布局尺寸或屏幕坐标。
+            if (previous == next) return; // 不累积重复监听。
+            if (previous != null) previous.removeOnAttachStateChangeListener(this); // 换主体后不响应旧控件。
+            endpoint = next == null ? null : new WeakReference<>(next); // 换消息时彻底放弃当前候选。
+            if (next != null) next.addOnAttachStateChangeListener(this); // 监听从预览返回而行根始终未离窗的情形。
         }
 
         void remove(View view) { // 换绑后旧回调即使已出队也不能再认领控件。
+            track(null); // 同时撤销对原主体的监听，禁止后续借用同一行的新内容。
             view.removeOnLayoutChangeListener(this); // 清理属于该轮的布局监听。
             view.removeOnAttachStateChangeListener(this); // 清理属于该轮的挂窗监听。
         }
@@ -397,13 +423,17 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
 
         @Override // 缓存行原样挂回不保证重新经过整行绑定。
         public void onViewAttachedToWindow(View view) { // 已有主体交由各自绘制监听恢复。
-            if (!retriesByRow.containsKey(view)) bound = true; // 初次未命中且旧预算已耗尽时，重新挂窗仍可核对一次。
-            check(view); // 仅缺失的主体需重新查询。
+            View home = row.get(); // 该回调既可能来自行本身，也可能来自原来的正文或图片。
+            if (home == null || holders.get(home) != this) return; // 行已回收或换票时不认领。
+            if (view != home && (endpoint == null || endpoint.get() != view || !contains(home, view))) return; // 移进预览窗口不属于返回聊天行。
+            if (!retriesByRow.containsKey(home)) bound = true; // 只由真实挂回事件续一次检查预算。
+            check(home); // 已有主体由它自己的窗口监听恢复，缺失的才重装。
         }
 
         @Override // 暂时离窗不等于换消息，保留弱票据供重挂核对。
         public void onViewDetachedFromWindow(View view) { // 具体任务由 Retry 的同类监听暂停，此处只清理失效持有者。
-            if (get() == null) remove(view); // 不再为消失的持有者保留回调。
+            View home = row.get(); // 不将临时离窗的正文误当作行根。
+            if (home != null && get() == null) remove(home); // 模板确实消失才释放两处监听。
         }
     }
 
@@ -472,9 +502,16 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         @Override // 当前布局若刚拿到真实主体，留一次测量机会，不能先交一帧大图。
         public boolean onPreDraw() { // 无变化、已换行或撤销一律放行。
             if (closed || !queued || observer == null || holders.get(view) != ticket) return true; // 旧窗口不能取消新项的显示。
+            ViewTreeObserver tree = observer; // run 会注销自己，限次判断必须使用原窗口。
             boolean ready = RowDecor.ready(view); // 已经完成的正常行不因重复事件挡帧。
             run(); // 同一票据只有一个回调能消费，内部核实模板、行和消息。
             if (ready || holders.get(view) != ticket || !RowDecor.ready(view)) return true; // 未得到真实目标时沿用有限重试，不阻塞整窗。
+            try { // 同窗多行或后续媒体补测不能连续取消绘制。
+                if (!MediaSize.holdWindow(tree)) return true; // 已经有一行在等待首帧时立即放行。
+            } catch (RuntimeException | LinkageError failure) { // 若观察器失效，优先保留原有绘制。
+                problem(failure); // 限次记录窗口兼容问题。
+                return true; // 不因监听失败阻塞宿主绘制。
+            }
             view.postInvalidateOnAnimation(); // 让刚登记的尺寸和时间监听获得新的预绘制机会。
             return false; // 本实例在 run 中已关闭，只跳过从无到有的这个中间画面。
         }

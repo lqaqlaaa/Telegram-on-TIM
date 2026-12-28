@@ -35,6 +35,11 @@ final class MediaAnchor { // 定位已核验的媒体并判断昵称资格，装
         return !media || video || targetId == ALBUM_PANEL; // 正文、文件和引用沿用旧规则；媒体仅放行已核验视频与多图面板，单图可能承载自定义表情。
     }
 
+    static boolean fitsHeader(int x, int y, int width, int height, int shellWidth, int top, int available, int original) { // 只在已核验的视频、相册留位后检查真实画面，媒体分类仍由 allowHeader 决定。
+        if (x < 0 || top < 0 || y < top || width <= 0 || height <= 0 || original <= 0 || available < original) return false; // 拒绝重叠标题、无尺寸、向左越界或原有画面净空被压缩。
+        return (long) x + width <= shellWidth && (long) y + height <= (long) top + available; // 真实右边和底边都须落在外壳净空内，长整数避免溢出误放行。
+    }
+
     static View find(View row, Object component) { // 仅在常规文字或既有媒体路径没有目标时查询。
         if (!(row instanceof ViewGroup) || component == null || Looper.myLooper() != Looper.getMainLooper()) return null; // 空行和后台预处理不访问控件树。
         String type = component.getClass().getName(); // 只按完整组件名分流，不使用业务对象或消息类型字段。

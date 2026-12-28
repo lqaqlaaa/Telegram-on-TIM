@@ -1,26 +1,33 @@
 package io.github.lqaqlaaa.tot; // 尺寸接管仅供同包的行绑定使用。
 
 import android.graphics.drawable.Drawable; // 仅临时查询图片固有宽高，不留存对象或读取像素。
+import android.os.Handler; // 实际绘制结束后再解除窗口放行保护，不在绘制回调中改监听列表。
 import android.os.Looper; // 限定安装入口在界面线程。
 import android.view.View; // 观察挂窗和实际布局，在离窗时撤销待执行动作。
 import android.view.ViewGroup; // 识别容器和原始布局参数，保留宿主外距。
+import android.view.ViewTreeObserver; // 只在单图挂窗且待核对尺寸时登记一次预绘制。
 import android.widget.ImageView; // 图片与行动画均使用等比居中，不更换内容。
 import android.widget.LinearLayout; // 单表情以绘制层外距补偿等比变换后的实占尺寸。
 import android.widget.RelativeLayout; // 复制图片的原始定位规则，保留进度层和按钮锚点。
 import java.util.ArrayList; // 只跟踪绘制面到本行之间的短路径，不扫描其他分支。
+import java.util.WeakHashMap; // 仅弱标记尚未真正出画的窗口，不保留图片、消息或行。
 
-final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnAttachStateChangeListener { // 由本行独占，清理句柄不登记到全局表。
+final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener { // 每次绑定独立核对首帧，撤销逻辑仍由本行持有。
+    private static final WeakHashMap<ViewTreeObserver, Boolean> WAITING = new WeakHashMap<>(); // 同一窗口即使连续换绑多张图，也必须先实际绘制一次才能再次暂缓。
     private static final Runnable NONE = () -> {}; // 未接管时也允许绑定端统一撤销。
     private static int reported; // 仅按原因限次诊断，不记录媒体尺寸或消息标识。
     private final View target, part; // 时间目标和真正改变尺寸的绘制面可能不是同一层。
     private final ViewGroup row; // 以本行实宽代替全屏宽度，支持分屏及浮窗。
     private final ArrayList<View> path = new ArrayList<>(5); // 仅由行及本次清理动作持有，解绑后没有静态引用。
-    private final Runnable pending = this::resize; // 与清理入口分离，离窗时可按身份撤队。
+    private final Runnable pending = () -> resize(false); // 非单图仍按原有动画帧节奏测量，不拦截它们的绘制。
+    private final PhotoPass photo; // 仅独立单图拥有测量凭据和两次宿主回写认领机会。
+    private View photoRoot; // 固定首次登记的聊天行根，不能跟着同一图片控件换到另一行。
+    private ViewTreeObserver observer; // 只保存本次待处理的窗口观察器，退出时按原身份移除。
     private final int dp; // 固定本轮配置，像素随窗口密度重算。
     private final boolean face; // 单系统表情不能用图片缩放方式改变文字跨度。
     private ViewGroup.MarginLayoutParams original, installed; // 原件始终只读，副本身份用于防止复用误还原。
     private ImageView.ScaleType oldType; // 只在确实改过图片缩放方式时记录旧值。
-    private int sourceW, sourceH; // 冻结第一次有效的原生几何，不把调整结果当作新源尺寸。
+    private int sourceW, sourceH; // 同源的原生尺寸随合法回写更新；双零只表示尚无比例，不能把临时外框记成原图。
     private int frameW, frameH; // 上一次提交的外框像素，避免重复触发布局。
     private int column, lastEdge; // 列宽或密度变化后可重新尝试放大。
     private int capW, capH; // 每个方向只接受一次父容器实测纠偏，防止越量越小。
@@ -40,7 +47,8 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
             state = new MediaSize(target, part, row, size); // 在改动前确定唯一绘制面和完整父链。
             for (View view : state.path) view.addOnLayoutChangeListener(state); // 观察首次测量、外壳重排和窗口变窄。
             part.addOnAttachStateChangeListener(state); // 离屏预绑定的控件要在实际挂窗后测量。
-            state.schedule(); // 已经布局且本次未重测时也执行一次。
+            if (part == target) state.resize(true); // 已核实的独立单图先写本次参数，让列表首次测量直接采用目标尺寸。
+            state.schedule(); // 已挂窗时同一轮绘制前复核列宽，离屏预取则等挂窗通知。
             return state; // 由行绑定在时间层撤回后同步释放。
         } catch (RuntimeException | LinkageError error) { // 捕获宿主接口变化和不兼容的视图实现。
             if (state != null) state.run(); // 移除已经注册的部分监听。
@@ -54,6 +62,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         this.part = part; // 只有此层可以改动布局参数或缩放。
         this.row = row; // 仅用当前行做宽度和父链边界。
         this.dp = dp; // 配置变动由下一次重新绑定接收。
+        photo = part == target ? new PhotoPass() : null; // 表情和行动画既不重新认领参数，也不使用单图首帧保护。
         face = !(part instanceof ImageView); // 非图片分支已由锚点验证为独立表情绘制层。
         for (View node = part; node != row; node = (View) node.getParent()) path.add(node); // 从已核实的直属子项沿父链收集到槽位。
         path.add(row); // 行自身尺寸改变也要重新计算，不以小图初始宽度限宽。
@@ -88,14 +97,126 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         return (float) safe / Math.max(w, h); // 横纵共用同一倍率，非正方形表情也不拉伸。
     }
 
+    static Box photoSource(boolean binding, int fixedW, int fixedH, int imageW, int imageH, int measuredW, int measuredH) { // 每次只选同一来源的一整对内容尺寸。
+        if (fixedW > 0 && fixedH > 0) return new Box(fixedW, fixedH); // 新绑定的显式宽高优先于控件尚未清掉的旧占位图。
+        if (imageW > 0 && imageH > 0) return new Box(imageW, imageH); // 自适应布局也能在首次测量前使用可用的图片固有比例。
+        if (binding || measuredW <= 0 || measuredH <= 0) return null; // 绑定时屏蔽上一条消息的实测值，不凑出跨消息的宽高比。
+        return new Box(measuredW, measuredH); // 本轮布局完成仍无图片时，才用本轮实测内容区兜底。
+    }
+
+    static final class PhotoPass { // 测量证明和回写次数只属于本次行绑定，不随重挂或重新测量补充。
+        private Object measured; // 仅核对布局参数身份，不引用图片或消息。
+        private int declaredW, declaredH; // 记录实测当时参数的两个方向，识别宿主在同一对象上原地回写。
+        private int changes; // 只统计已经确认合法的外部改动，不统计本模块的重排。
+        private FirstDraw first = new FirstDraw(); // 每组经验证的宿主参数只允许一次首帧测量保护。
+
+        void measured(Object params, int width, int height) { // 只由本次单图的真实布局通知更新，父级移动不能冒充新测量。
+            measured = params; // 离窗时传空，防止重挂后沿用旧的实际外框。
+            declaredW = width; // 保存布局参数中的宽度或自适应标志。
+            declaredH = height; // 高度必须与同一轮宽度对应。
+        }
+
+        boolean fresh(Object params, int width, int height) { // 判断当前实测值能否作为无图时的比例来源。
+            return params != null && params == measured && width == declaredW && height == declaredH; // 未布局、换对象或原地换尺寸均不能使用上次测量。
+        }
+
+        private static boolean valid(int value) { // 允许标准自适应参数及 Android 可表达的正像素，不接管主动收起的零尺寸。
+            return value == ViewGroup.LayoutParams.WRAP_CONTENT || value == ViewGroup.LayoutParams.MATCH_PARENT || (value > 0 && value <= 0x00ffffff); // 拒绝未知负值和带测量状态位的宽高。
+        }
+
+        boolean reclaim(boolean live, boolean compatible, int width, int height) { // 同一消息异步回填可能先写缩略图，再写完整图片。
+            if (!live || !compatible || changes >= 2 || !valid(width) || !valid(height)) return false; // 过期、改用其他布局或持续回写时交还宿主。
+            changes++; // 在下一次布局写入前消耗机会，防止回调重入造成无限争抢。
+            first = new FirstDraw(); // 仅确认宿主真实换参才重开一次校正，窗口仍须先画出上一次结果。
+            return true; // 调用端将当前宿主参数设置为新的恢复基线。
+        }
+
+        static Box frame(int w, int h, int edge, int availableW, int availableH) { // 未知比例只暂定显示上限，不把方框作为原始图像数据。
+            if (w == 0 && h == 0) return fit(1, 1, edge, availableW, availableH); // 待重测且完全缺少可靠比例时，用等比居中的限边框避免先显示大图。
+            return fit(w, h, edge, availableW, availableH); // 真图到达立即按同源比例重算，单边无效仍拒绝。
+        }
+    }
+
+    static final class FirstDraw { // 同一组有效宿主参数只在第一次预绘制检查是否需要让出一帧。
+        private boolean checked; // 后续布局即使持续改写尺寸也不再阻止绘制。
+
+        boolean defer(boolean owned, boolean requested, boolean shown, int width, int height, int wantedW, int wantedH) { // 同步提交尚未重测与本次预绘制刚提交的外框共用一个判断。
+            if (checked) return false; // 同一行重复布局或离窗重挂必须放行。
+            checked = true; // 首次就正确、缺图或未写入也结束首帧阶段，不在滚动中突然拦帧。
+            if (!owned || !requested || !shown) return false; // 未接管、已经重测或隐藏的单图不影响整个窗口。
+            if (width <= 0 || height <= 0 || wantedW <= 0 || wantedH <= 0) return false; // 空白外框或无有效目标尺寸时不等待。
+            return width != wantedW || height != wantedH; // 只切换比例模式或重复提交相同几何无需重新出帧。
+        }
+    }
+
+    static boolean holdWindow(ViewTreeObserver tree) { // 供单图首测和同包的迟到主体共用窗口预算，返回真才允许暂缓本帧。
+        if (tree == null || !tree.isAlive() || WAITING.containsKey(tree)) return false; // 窗口已失效或上次尚未出画时放行，不能因连续换绑无限拦帧。
+        Handler main = new Handler(Looper.getMainLooper()); // 在主线程完成这次绘制后再安全注销回调。
+        tree.addOnDrawListener(new ViewTreeObserver.OnDrawListener() { // 静态方法内的回调不引用行、尺寸实例或图片。
+            private boolean posted; // 已安排释放时无需再次提交清理。
+
+            @Override // 只有真正进入绘制才允许下一批图片再次暂缓。
+            public void onDraw() { // 其他组件取消的预绘制不算一次成功出画。
+                if (posted) return; // 重入绘制也只提交一次。
+                posted = true; // 回调执行前锁住当前释放任务。
+                main.post(() -> { // 系统不允许在分发绘制时直接移除绘制监听。
+                    WAITING.remove(tree); // 即使原窗口已销毁，也释放弱索引内的占位。
+                    if (tree.isAlive()) safely(() -> tree.removeOnDrawListener(this)); // 只从注册时的窗口撤销本次绘制回调。
+                });
+            }
+        });
+        WAITING.put(tree, Boolean.TRUE); // 监听安装成功才占用窗口预算，弱键不延长窗口寿命。
+        return true; // 本次允许重测后再画，下一次预绘制必须放行。
+    }
+
+    private void unobserve() { // 解绑、离窗与预绘制完成共用同一撤销路径。
+        ViewTreeObserver old = observer; // 不从已经复用的新窗口猜测旧监听的归属。
+        observer = null; // 先让已入队的旧回调失效，再移除监听。
+        if (old != null && old.isAlive()) old.removeOnPreDrawListener(this); // 失效的观察器不再访问。
+    }
+
+    @Override // 单图只在挂窗、绑定或真实布局事件后检查一次，不永久跟帧。
+    public boolean onPreDraw() { // 在当前布局结束且画面尚未提交时修正没有初始几何的单图。
+        ViewTreeObserver tree = observer; // 保留登记时的精确窗口用于本次复核。
+        try { // 任何不兼容都以放行宿主绘制为先。
+            unobserve(); // 本轮开始先注销，自己不通过持续监听或主动刷新制造新帧。
+            if (tree == null || closed || !part.isAttachedToWindow() || part.getViewTreeObserver() != tree) return true; // 旧窗口或旧消息的回调不干预新画面。
+            resize(false); // 用本轮真实列宽、内距和已加载的固有尺寸核实首帧。
+            if (closed) return true; // 复核期间若发生换项或失去接管权，旧回调不能干预新消息。
+            boolean defer = photo.first.defer(mine(), part.isLayoutRequested(), part.isShown(), part.getWidth(), part.getHeight(), frameW, frameH); // 已提交的临时上限与真实比例共用一次首帧保护。
+            if (defer) schedule(); // 仅错帧时补一次复核，即使下一轮外框不变也能确认结果。
+            return !defer || !holdWindow(tree); // 主线迟到主体与同窗所有单图共用出画限制，不能连续取消窗口绘制。
+        } catch (RuntimeException | LinkageError error) { // 不能把观察器失效传到整个聊天页。
+            run(); // 撤销本行尚属本次的参数和监听。
+            notice(128, "单图首次测量失败，已回退原布局并放行绘制。"); // 只报告原因类别，不输出媒体信息。
+            return true; // 失败时绝不等待下一次预绘制。
+        }
+    }
+
     private void schedule() { // 绝不在父布局计算过程中直接修改子项。
-        if (closed || queued || !part.isAttachedToWindow()) return; // 多层通知只排一次，未挂窗等待 attach。
+        if (closed || queued || observer != null || !part.isAttachedToWindow()) return; // 多级布局合并为一次，离屏时不占用窗口观察器。
+        if (part == target) { // 只有已验证的独立单图需要在本帧出画前复核。
+            try { // 观察器可能随宿主切换窗口而失效。
+                ViewTreeObserver tree = part.getViewTreeObserver(); // 不给未挂窗的临时视图树注册回调。
+                if (!tree.isAlive()) return; // 新窗口挂接后会再次收到真实通知。
+                observer = tree; // 先记住归属，异常时仍能有针对性地清理。
+                tree.addOnPreDrawListener(this); // 同轮布局结束即可测量，无需等下一动画帧。
+            } catch (RuntimeException | LinkageError error) { // 不把窗口切换故障带回宿主布局。
+                run(); // 撤销未完成的注册和已提交的单图参数。
+                notice(256, "单图预绘制监听不可用，已保留原布局。"); // 每类问题只报告一次。
+            }
+            return; // 单图不再另投一份下一帧任务。
+        }
         queued = true; // 在投递前登记，防止同帧重复入队。
         part.postOnAnimation(pending); // 交给下一帧在布局回调外统一计算。
     }
 
     @Override // 只观察本行路径上已注册的视图。
     public void onLayoutChange(View view, int l, int t, int r, int b, int ol, int ot, int or, int ob) { // 不缓存屏幕坐标，也不监控每帧绘制。
+        if (!closed && photo != null && view == part) { // 只认可本轮单图控件自身真正完成的布局。
+            ViewGroup.LayoutParams params = view.getLayoutParams(); // 同时记录参数对象及其当前宽高，防止下次被异步改写。
+            if (params != null) photo.measured(params, params.width, params.height); // 控件复用前的尺寸没有这次布局通知，不能作为新图比例。
+        }
         schedule(); // 同尺寸重排也可能对应图片固有比例的变化。
     }
 
@@ -107,44 +228,82 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
     @Override // 未复用的缓存行可能再次回到原位置。
     public void onViewDetachedFromWindow(View view) { // 暂停排队而非把原生尺寸反复写回。
         queued = false; // 下次挂窗仍有机会重新测量。
+        if (photo != null) photo.measured(null, 0, 0); // 清空离窗前的测量证明，保留已经消耗的认领与拦帧次数。
+        safely(this::unobserve); // 解除旧窗口的一次性预绘制，保留同项已生效的尺寸和预算。
         view.removeCallbacks(pending); // 不在离屏缓存中继续更新。
     }
 
-    private void resize() { // 始终基于当前有效的父链和本次绑定保存的原生几何。
+    private boolean livePhoto() { // 气泡槽的直属父级可能是模板内层，不能把它直接当作持有者的行根。
+        for (View owner = row; owner != null; owner = owner.getParent() instanceof View parent ? parent : null) { // 仅向上寻找本次真实装饰登记的根，不扫描其他图片。
+            if (!RowDecor.owns(owner, target)) continue; // 仅识别绑定端真实登记的行根，而非相邻包装层。
+            if (photoRoot == null) photoRoot = owner; // 初次同步绑定记住唯一行根，不允许后续改认另一行。
+            return photoRoot == owner && ChatRows.live(owner, target) && !closed; // 重查真实持有者、票据和同一消息，查询中换绑也拒绝。
+        }
+        return false; // 未登记在聊天行中的图片没有接管资格。
+    }
+
+    private boolean reclaimPhoto() { // 只处理已提交的单图参数被宿主换对象或原地修改尺寸的情况。
+        if (photo == null || installed == null || mine() || !(part.getLayoutParams() instanceof ViewGroup.MarginLayoutParams latest)) return false; // 仅缩放模式改变、非单图或未知布局都不能重抢。
+        boolean compatible = latest.getClass() == original.getClass() && (!(latest instanceof LinearLayout.LayoutParams linear) || linear.weight == 0f); // 必须沿用已验证的准确参数类型且无权重。
+        if (((ImageView) part).getScaleType() == ImageView.ScaleType.MATRIX) return false; // 手势预览或宿主矩阵不得被改为等比居中。
+        if (!photo.reclaim(livePhoto() && part.getLayoutParams() == latest, compatible, latest.width, latest.height)) return false; // 写前再次核实当前项与参数身份，且同一绑定至多接受两次回填。
+        installed = null; // 旧副本即使被宿主原地更新也已属于宿主，不得再用旧宽高判断归属。
+        original = null; // 下方重新采集最新合法参数为恢复原件，采集失败则保持宿主现状。
+        sourceW = sourceH = 0; // 新参数不能复用先前缩略图的原生比例。
+        frameW = frameH = 0; // 即使目标长边未变，也不能误以为新参数已经按目标尺寸提交。
+        capW = capH = 0; // 释放此前针对旧包装尺寸的单次限幅，不延续旧图裁剪。
+        return true; // 本轮继续走统一参数校验、比例计算及副本提交。
+    }
+
+    private void abandon() { // 迟到回调发现原位置已经不再承载本次消息时，只移除旧监听。
+        if (photo != null) { // 不改变非单图既有的恢复顺序。
+            installed = null; // 不向新项或预览写回旧行参数。
+            oldType = null; // 不还原上一条消息的缩放方式。
+        }
+        run(); // 正常解绑仍由 RowDecor 直接调用 run，按最新基线恢复。
+    }
+
+    private void resize(boolean binding) { // 单图允许在待重测时先限定显示长边，非单图仍须完成实际布局。
         queued = false; // 本次已出队，允许后续真实布局通知。
-        if (closed || !part.isAttachedToWindow()) return; // 复用前的迟到动作不能影响新行。
+        if (closed || (!binding && !part.isAttachedToWindow())) return; // 迟到的回调不能改变已关闭或离屏的行。
         try { // 延迟操作异常也要回退已经写过的部分。
             for (int i = 0; i < path.size() - 1; i++) { // 逐级验证最初的直接归属，不能只认同一个资源编号。
                 if (path.get(i).getParent() != path.get(i + 1)) { // 控件已被移入另一行或包装层。
-                    run(); // 释放旧监听，按身份恢复仍属本次的状态。
+                    abandon(); // 控件已换父级，只撤销单图监听，不能把原参数写进预览。
                     return; // 禁止按旧列宽操作新层级。
                 }
             }
-            if (!part.isLaidOut() || part.isLayoutRequested() || row.isLayoutRequested() || row.getWidth() <= 0) return; // 不用上一轮复用尺寸，等已注册的布局通知。
-            if (MediaAnchor.sizeSlot(target) == null || MediaAnchor.sizePart(target) != part || !owns()) { // 宿主换图层、切换交互布局或另写参数时停止接管。
+            if (MediaAnchor.sizeSlot(target) == null || MediaAnchor.sizePart(target) != part || (photo != null && !livePhoto())) { // 必须先确认同项和原始单图链，绝不从相册或预览重新认领。
+                abandon(); // 已经不属于本轮的控件不能接受旧布局或旧缩放方式。
+                return; // 归属失效时连认领次数也不消耗。
+            }
+            boolean rewritten = !owns(); // 区分自己的未完成布局与宿主新写入的参数。
+            if (rewritten && !reclaimPhoto()) { // 参数不合法、被其他显示模式接管或机会已耗尽。
                 run(); // 不与宿主循环争夺尺寸。
                 return; // 已经恢复，不再要求重测。
             }
             if (part.getVisibility() != View.VISIBLE || target.getVisibility() != View.VISIBLE) return; // 隐藏状态不以旧尺寸改动布局。
-            if (original == null && !capture()) return; // 首次未得到有效几何时等待后续布局。
+            boolean unsettled = binding || !part.isLaidOut() || part.isLayoutRequested() || row.isLayoutRequested(); // 单图即使收到新的重测请求也必须在本次出画前尝试提交限边框。
+            if (photo == null && (unsettled || row.getWidth() <= 0)) return; // 只有依赖原始几何的表情和动画继续等待布局完成。
+            if (original == null && !capture(binding)) return; // 合法后写参数与首次安装走同一采集路径，以本次宿主原件作为恢复基线。
             int edge = pixels(dp, part.getResources().getDisplayMetrics().density); // 当前窗口的密度变化需要重新换算。
-            int width = row.getWidth() - row.getPaddingLeft() - row.getPaddingRight(); // 不使用整屏宽度或随小图一起收缩的包装层宽度。
-            if (edge <= 0 || width <= 0) return; // 等待真实可用列宽。
+            int width = Math.max(0, row.getWidth() - row.getPaddingLeft() - row.getPaddingRight()); // 预取时行宽可能尚未建立，暂时只采用固定父框与配置长边。
+            if (edge <= 0 || (!unsettled && width <= 0)) return; // 单图在列宽未建立时先按长边和固定父框预排。
             boolean changed = column != width || lastEdge != edge; // 旋转、分屏或显示密度变化允许重新展开。
             if (changed) capW = capH = 0; // 清掉上一列的缩小纠偏，不能永久锁住小图。
             column = width; // 缓存列宽只为防止同一约束下反复试探。
             lastEdge = edge; // 后续只比较换算后的实际长边。
-            int maxW = room(true, changed ? 0 : frameW); // 扣除祖先内外距和行内其他槽位的空间。
-            int maxH = room(false, changed ? 0 : frameH); // 按固定高度限高，不把滚动列表的当前行高当作上限。
+            int maxW = room(true, changed || unsettled ? 0 : frameW); // 不能把上轮父框的宽度误当作本次重新测量后的上限。
+            int maxH = room(false, changed || unsettled ? 0 : frameH); // 高度同样只在本轮布局稳定后纠偏。
             if (face) sizeFace(edge, maxW, maxH); // 只改变独立绘制层及其布局占位。
-            else sizeImage((ImageView) part, edge, maxW, maxH); // 单图和行内动画共用等比居中策略。
+            else sizeImage((ImageView) part, edge, maxW, maxH, binding || rewritten); // 宿主刚换参时优先新参数，不让原来的占位图立即覆盖它。
         } catch (RuntimeException | LinkageError error) { // 不传递可能携带宿主详情的异常正文。
             run(); // 归还部分写入的布局参数和显示方式。
             notice(2, "媒体尺寸调整遇到不兼容布局，已停止本次调整。"); // 诊断与聊天内容无关。
         }
     }
 
-    private boolean capture() { // 只在首次完整测量后保存宿主原生参数。
+    private boolean capture(boolean binding) { // 单图允许测量前读取显式参数或固有尺寸，其他绘制面仍在布局完成后采样。
         if (!(part.getLayoutParams() instanceof ViewGroup.MarginLayoutParams params)) return false; // 不替换未知参数类型。
         boolean linear = params.getClass() == LinearLayout.LayoutParams.class && ((LinearLayout.LayoutParams) params).weight == 0f; // 权重项不能改为固定像素。
         if (!linear && (face || params.getClass() != RelativeLayout.LayoutParams.class)) { // 复制已知的准确类型，不能丢失子类的自定义约束。
@@ -160,12 +319,21 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
             if (Math.abs(part.getPivotX() - sourceW * .5f) > .5f || Math.abs(part.getPivotY() - sourceH * .5f) > .5f) return false; // 非中心枢轴无法用对称外距安全补偿。
         } else { // 无图或占位期间用宿主给出的初始内容尺寸兜底。
             if (((ImageView) part).getScaleType() == ImageView.ScaleType.MATRIX) return false; // 不覆盖宿主自定义矩阵或手势缩放。
-            sourceW = (params.width > 0 ? params.width : part.getWidth()) - part.getPaddingLeft() - part.getPaddingRight(); // 不把图片边距算入源宽高比。
-            sourceH = (params.height > 0 ? params.height : part.getHeight()) - part.getPaddingTop() - part.getPaddingBottom(); // 时间层底距不会被当成图片的一部分。
-            if (part == target && (sourceW <= 0 || sourceH <= 0) && ((ImageView) part).getDrawable() == null) return false; // 零尺寸且未加载时不缓存坏比例。
+            if (part == target) { // 行动画固定用方框，不从其占位图推测照片比例。
+                int padW = part.getPaddingLeft() + part.getPaddingRight(); // 只从原生外框扣除左右内距。
+                int padH = part.getPaddingTop() + part.getPaddingBottom(); // 图片固有宽高本身不包含控件的上下内距。
+                Drawable drawable = ((ImageView) part).getDrawable(); // 仅在当前调用中查询几何，不缓存旧图或图像数据。
+                int imageW = drawable == null ? 0 : drawable.getIntrinsicWidth(); // 无图时让配对选择逻辑跳过固有宽度。
+                int imageH = drawable == null ? 0 : drawable.getIntrinsicHeight(); // 只接受同一绘制对象的有效固有高度。
+                boolean fresh = !binding && photo.fresh(params, params.width, params.height); // 只有绑定后的同一对象、同一组参数才能提供实测比例。
+                Box source = photoSource(!fresh, params.width - padW, params.height - padH, imageW, imageH, fresh ? part.getWidth() - padW : 0, fresh ? part.getHeight() - padH : 0); // 即使仍有重测请求，也可采信本轮已经完成的同源测量。
+                if (source == null && binding && !part.isLayoutRequested()) return false; // 尚未请求布局的绑定先等预绘制；已请求重测则立即使用临时长边上限。
+                sourceW = source == null ? 0 : source.width; // 无可用比例时记录未知，不把回收行实宽当成新图原宽。
+                sourceH = source == null ? 0 : source.height; // 同步保留未知高度，后续真图到达仍按真实比例显示。
+            }
         }
         original = params; // 所有前提均成立才开始本次所有权记录。
-        return true; // 以后窗口变化复用此原件，不取本次安装的副本为源。
+        return true; // 窗口变化沿用最新宿主原件，绝不拿本模块刚安装的尺寸副本当恢复基线。
     }
 
     private int room(boolean horizontal, int previous) { // 从内到外计算本绘制面可用的总尺寸，包含其自身内距。
@@ -186,7 +354,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
             int actual = (horizontal ? parent.getWidth() : parent.getHeight()) - used; // 等实际重测后再判断包装层是否拒绝扩展。
             if (actual > 0) measured = Math.min(measured, actual); // 未完成布局的空层不能成为永久上限。
         }
-        if (horizontal) limit = Math.min(limit, Math.min(column - used, column - column / 5)); // 行内至少预留五分之一给头像和对侧空白，不重复扣减。
+        if (horizontal && column > 0) limit = Math.min(limit, Math.min(column - used, column - column / 5)); // 列宽未定时先按配置长边和固定父框预排，实测后为头像及对侧留出五分之一。
         int cap = horizontal ? capW : capH; // 两个方向各自只允许一次被动缩小。
         if (cap == 0 && measured < previous) { // 已提交并重测后仍受限时，按实际空间纠偏一次。
             cap = measured; // 固定此列上限，杜绝包装层收缩和再次放大的循环。
@@ -196,20 +364,20 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         return cap == 0 ? limit : Math.min(limit, cap); // 保留更严格的显式限制。
     }
 
-    private void sizeImage(ImageView image, int edge, int maxW, int maxH) { // 不调用解码、下载、播放或图片替换接口。
+    private void sizeImage(ImageView image, int edge, int maxW, int maxH, boolean binding) { // 同步预排和实测共用相同的限宽、等比缩放及原件恢复规则。
         int padW = image.getPaddingLeft() + image.getPaddingRight(); // 左右内距不属于图片内容。
         int padH = image.getPaddingTop() + image.getPaddingBottom(); // 只读取当前底距，时间层可独立增减。
         int w = sourceW, h = sourceH; // 图片未加载时使用本次初始的有效宽高。
         if (part != target) { // 已核实的行动画与单表情使用同一方框。
             w = h = 1; // 内容仍由 FIT_CENTER 等比缩放，不拉成方形。
-        } else { // 只有独立图片按固有比例计算外框。
+        } else if (!binding) { // 绑定首轮不让残留占位图覆盖新参数，布局后再按真正的图片比例修正。
             Drawable drawable = image.getDrawable(); // 局部查询几何，不缓存图片或遍历其内容。
             if (drawable != null && drawable.getIntrinsicWidth() > 0 && drawable.getIntrinsicHeight() > 0) { // 异步加载后以实际比例代替初始占位。
                 w = drawable.getIntrinsicWidth(); // 不依赖被宿主裁切过的控件宽度。
                 h = drawable.getIntrinsicHeight(); // 同一绘制对象提供高度。
             }
         }
-        Box box = fit(w, h, edge, maxW - padW, maxH - padH); // 先限制可绘制区域，再加回内距。
+        Box box = PhotoPass.frame(w, h, edge, maxW - padW, maxH - padH); // 未知比例暂限两边，固有宽高到达后按真图重新适配。
         if (box == null) return; // 空间尚不足时等待下一次真实布局。
         int width = Math.min(maxW, Math.max(box.width + padW, image.getMinimumWidth())); // 不抵消时间层对极窄图片设置的最小宽度。
         int height = box.height + padH; // 时间底距仅在外框中计一次。
@@ -222,7 +390,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         next.width = width; // 只改当前绘制面的横向尺寸。
         next.height = height; // 不改外层包装、按钮或进度层。
         install(next, width, height); // 记录本次期望值，下一次布局检查实际约束。
-        notice(part == target ? 8 : 16, part == target ? "单图已按配置和行宽等比适配。" : "行内动画表情已按配置设置等比方框。"); // 只报告已执行的类别。
+        notice(part == target ? 8 : 16, part == target ? "单图已提交等比尺寸，实际外框由布局结果复核。" : "行内动画表情已按配置设置等比方框。"); // 不把尚未获知行宽的预排报告成最终显示。
     }
 
     private void sizeFace(int edge, int maxW, int maxH) { // 用变换处理固定大小的表情跨度，不能靠改变文字控件字号实现。
@@ -259,7 +427,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
     }
 
     private boolean owns() { // 检测宿主主动接管或其他动画改变显示状态。
-        if (installed != null && !mine()) return false; // 不重新抢回已被改写的参数。
+        if (installed != null && !mine()) return false; // 交给单图有限认领逻辑处理；此处不能将宿主新参数判断为自己的副本。
         if (installed == null && original != null && part.getLayoutParams() != original) return false; // 初次等待期间已更换的参数也不能覆盖。
         if (face) return part.getScaleX() == factor && part.getScaleY() == factor; // 只继续本次登记的等比变换。
         return installed == null || ((ImageView) part).getScaleType() == ImageView.ScaleType.FIT_CENTER; // 宿主切换显示方式后停止接管。
@@ -269,6 +437,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
     public void run() { // 先关闭异步入口，再分别还原仍属于本次的各项状态。
         if (closed) return; // 重复清理不干扰新行。
         closed = true; // 先拦截已出队的旧回调。
+        safely(this::unobserve); // 即使下一次布局不再发生，也不能让窗口继续持有旧行。
         safely(() -> part.removeCallbacks(pending)); // 只撤回本次排队的尺寸动作。
         safely(() -> part.removeOnAttachStateChangeListener(this)); // 不影响宿主或时间层的挂窗处理。
         for (View view : path) safely(() -> view.removeOnLayoutChangeListener(this)); // 每层独立解除，单项异常不会中断其余恢复。
@@ -279,7 +448,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         if (oldType != null && part instanceof ImageView image) { // 只有实际改过图片显示方式时才归还。
             safely(() -> { if (image.getScaleType() == ImageView.ScaleType.FIT_CENTER) image.setScaleType(oldType); }); // 保留后来设置的其他缩放方式。
         }
-        safely(() -> { if (mine()) part.setLayoutParams(original); }); // 归还原始参数对象，连同布局规则、边距与自适应语义一起恢复。
+        safely(() -> { if (mine()) part.setLayoutParams(original); }); // 仅覆盖仍属于本次的副本，归还最近一次合法认领的宿主原件和全部布局规则。
     }
 
     private static void safely(Runnable restore) { // 每个恢复动作拥有独立异常边界。
