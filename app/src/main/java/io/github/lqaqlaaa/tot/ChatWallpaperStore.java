@@ -8,6 +8,7 @@ import java.io.FileOutputStream; // 取暂存文件描述符以同步内容。
 import java.io.IOException; // 将读写故障转换为回退值或保存失败。
 import java.nio.file.Files; // 在同一目录下建暂存文件并原子替换。
 import java.nio.file.LinkOption; // 校验和打开时都拒绝把符号链接当作壁纸文件。
+import java.nio.file.NoSuchFileException; // 仅用明确的目标缺失异常识别尚未保存，不把访问失败当作缺失。
 import java.nio.file.Path; // 将文件逻辑与 Android 上下文分开，以便 JVM 测试。
 import java.nio.file.StandardCopyOption; // 要求原子移动，不降级为删除后复制。
 import java.nio.file.attribute.BasicFileAttributes; // 拒绝非普通文件和长度不符的记录。
@@ -29,6 +30,28 @@ final class ChatWallpaperStore { // 外部只用静态接口；进程内共用�
 
     static ChatWallpaper load(Context context) { // 显式打开正式文件，供需要重新核对磁盘的调用方使用。
         return loadFile(resolve(context)); // 缺失或无效返回 THEME；不改变本进程已发布的快照。
+    }
+
+    static ChatWallpaper editable(Context context) { // 编辑基线必须来自可信磁盘状态，不使用展示回退或进程快照。
+        return editableFile(resolve(context)); // 仅解析宿主私有目标，目录不可用时返回 null 供调用方保留草稿。
+    }
+
+    static ChatWallpaper editableFile(Path file) { // JVM 测试与设置页共用可信读取，不创建目录或写入文件。
+        if (!hasTarget(file)) return null; // 没有绝对目标及父路径时不能确认尚未保存。
+        try { // 把所有访问失败保留为未知状态，只有明确的目标缺失可以采用主题基线。
+            Path parent = file.getParent(); // 固定本次需要验证的父目录，不回退到进程工作目录。
+            BasicFileAttributes directory = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS); // 先确认直接父路径真实存在且不是链接。
+            if (!directory.isDirectory()) return null; // 普通文件、链接和其他节点不能作为可信父目录。
+            try { // 将目标属性检查与父目录检查分开，避免把父目录缺失当作未保存。
+                Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS); // 目标存在则继续严格解析，目录或链接不会被当成缺失。
+            } catch (NoSuchFileException absent) { // 仅处理目标属性读取明确报告的缺失，不接收权限或其他 I/O 故障。
+                BasicFileAttributes verified = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS); // 再次确认父目录仍有效，排除父目录消失造成的缺失。
+                return verified.isDirectory() ? ChatWallpaper.THEME : null; // 只有真实目录下的明确缺失才代表尚未保存的主题基线。
+            }
+            return readRecord(file); // 复用版本、类型、长度、反码和编号校验，坏记录或中途失败均返回 null。
+        } catch (IOException | RuntimeException unreadable) { // 父目录缺失、拒绝访问及提供方故障都不构成可信默认值。
+            return null; // 调用方必须保留未知基线，不能因此清除尚未保存的壁纸草稿。
+        }
     }
 
     static boolean save(Context context, ChatWallpaper requested) { // 由设置的明确保存动作调用，不在绘制过程中写入。

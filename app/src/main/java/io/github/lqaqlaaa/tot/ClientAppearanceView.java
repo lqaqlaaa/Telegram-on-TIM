@@ -7,6 +7,7 @@ import android.content.res.Configuration; // 根据 Android 系统配置判定�
 import android.content.res.Resources; // 从系统资源创建独立主题，不继承 TIM 主题。
 import android.graphics.drawable.ColorDrawable; // 提供不透明的行底色。
 import android.graphics.drawable.RippleDrawable; // 提供原生触摸反馈，不做模糊或折射。
+import android.os.Bundle; // 只编码模块自己的外观草稿，不保存宿主视图或聊天数据。
 import android.os.Handler; // 将读写结果交回创建页面的主线程。
 import android.os.Looper; // 明确绑定主线程消息队列。
 import android.text.InputType; // 为六位十六进制输入关闭拼写建议。
@@ -22,6 +23,7 @@ import android.widget.TextView; // 使用原生文字控件显示名称、数值
 import java.util.Locale; // 固定 RGB 十六进制值的显示格式。
 import java.util.concurrent.Executor; // 将同步磁盘操作隔离在工作线程。
 import java.util.concurrent.Executors; // 让此页面发出的读写串行执行。
+import java.util.function.Consumer; // 将本页预览色板独立通知窗口，不与两份配置的保存成败绑定。
 import java.util.function.IntConsumer; // 只在确认选项后，把整数值交回草稿。
 
 final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有窗口挂载，不查找或修改 TIM 控件。
@@ -34,20 +36,25 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
     private final Handler main = new Handler(Looper.getMainLooper()); // 后台只提交回执，不直接操作控件。
     private final Context storage; // 保存时优先使用应用上下文，不依赖 TIM 页面或账号。
     private final Runnable back, applied; // 前者返回上一级，后者只通知已完整读验的提交。
-    private Appearance saved, draft = Appearance.defaults(); // 初读失败时 saved 为空，不把默认值当成可覆盖的磁盘基线。
+    private final Consumer<ClientTheme> recolor; // 窗口栏随草稿和读验结果换色，壁纸失败不阻止外观同步。
+    private Appearance saved, draft = Appearance.current(); // 首帧用已发布的模块配色，磁盘基线仍须独立读取后才能编辑。
     private ChatWallpaper savedWallpaper, wallpaper; // 按壁纸存储的独立基线判断是否有待提交的选择。
     private boolean started, busy = true, saving; // 首次挂载才读取；保存期间拦截重复点击和页内返回。
     private String status = "正在读取本地设置。"; // 区分读写中、草稿、失败和已读验结果。
     private ClientTheme palette; // 每次按草稿与系统昼夜重新解析自有控件配色。
     private ScrollView scroll; // 草稿变化后恢复原滚动位置。
     private AlertDialog dialog; // 脱离窗口时可收起仍未确认的选择窗。
+    private int[] pendingAppearance, pendingWallpaper; // 先保留已校验的旧基线与草稿，待读取最新磁盘再合并。
+    private int restoredScroll = -1; // 负数表示没有重建锚点，避免加载提示消耗真正的滚动恢复。
+    private boolean resumedWrite; // 标记重建前可能仍在保存，只核对结果而不重新提交。
 
-    ClientAppearanceView(Context context, Runnable back, Runnable applied) { // 挂载方在主线程创建，构造时不读取磁盘。
+    ClientAppearanceView(Context context, Runnable back, Runnable applied, Consumer<ClientTheme> recolor) { // 挂载方在主线程创建，构造时不读取磁盘。
         super(platform(context, systemDark())); // 根视图从空白的 Android 平台主题创建，不复制 TIM 主题。
         Context app = context.getApplicationContext(); // 取得同一应用的私有存储上下文，不读取业务状态。
         this.storage = app != null ? app : context; // 无应用上下文时仍由存储层检查传入上下文的私有目录。
         this.back = back; // 仅确认离开后交还自有导航。
         this.applied = applied; // 只有本次选中的全部保存项通过读验才通知调用方。
+        this.recolor = recolor; // 每次实际渲染都让所属窗口采用同一色板，不报告保存成功。
         setOrientation(VERTICAL); // 固定标题和状态，下方提供滚动内容。
         render(); // 首次显示使用独立外观和读取提示，不借用旧页面作为占位。
     }
@@ -56,19 +63,75 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
         super.onAttachedToWindow(); // 让 Android 先建立页面的窗口关系。
         if (started) return; // 暂时脱离再挂载时保留草稿，不重复覆写。
         started = true; // 同一实例只排队一次初始读取。
+        readSettings(); // 后续只有用户点击重新读取才会再次对账，不自动轮询。
+    }
+
+    private void readSettings() { // 初读与明确重试共用，只读盘且保留每个已确认的草稿差异。
+        if (saving) return; // 已经提交的写入必须先接收结果，读取不冒充取消保存。
+        if (saved != null) pendingAppearance = ClientAppearanceDraft.capture(saved, draft); // 重读前冻结已有可信外观基线与本页编辑。
+        if (savedWallpaper != null) pendingWallpaper = new int[] {savedWallpaper.id(), wallpaper.id()}; // 已可编辑的壁纸同样保留差异，未知项继续持有原pending。
+        busy = true; // 这次只读对账期间禁用编辑与重复重试。
+        status = "正在重新读取设置，已保留本页选择。"; // 读取不表示已保存，不会重交上一笔写入。
+        render(); // 在发出后台任务前显示明确的只读状态。
         IO.execute(() -> { // 两类配置独立读取，其中一类失败不阻断另一类。
             Appearance current = readAppearance(); // 只接受可信基线，以保留非外观字段。
-            ChatWallpaper background = readWallpaper(); // 从壁纸文件入口读取，保留存储定义的默认回退。
+            ChatWallpaper background = readWallpaper(); // 壁纸编辑基线须可信，坏记录不能用展示回退值代替。
             main.post(() -> { // 只在主线程更新页面模型和控件。
                 saved = current; // 无法确认外观时禁止写入，避免覆盖未知配置。
-                if (current != null) draft = current; // 使用实际读到的值而不是默认草稿。
-                savedWallpaper = wallpaper = background; // 两份相同代表壁纸还没有待写的修改。
+                if (current != null) { // 有最新可信基线才恢复旧窗口确实编辑过的字段。
+                    draft = ClientAppearanceDraft.restore(pendingAppearance, current); // 保存已生效时不会再制造相同的待写差异。
+                    pendingAppearance = null; // 成功对账后只保留本实例的新基线与草稿。
+                }
+                savedWallpaper = wallpaper = background; // 先以重新打开的壁纸文件建立最新基线。
+                if (background != null && pendingWallpaper != null) { // 壁纸可读时单独对账，不因外观文件不可读而丢其选择。
+                    if (pendingWallpaper[0] != pendingWallpaper[1]) wallpaper = ChatWallpaper.knownId(pendingWallpaper[1]); // 只恢复确实改变的壁纸，不回滚未编辑的新值。
+                    pendingWallpaper = null; // 之后由本实例基线判断是否仍有待保存修改。
+                }
                 busy = false; // 读取结束后恢复已取得可信值的选项。
                 status = (current == null ? "外观无法完整读取，已禁用外观编辑。" : "选择先留在本页，点击保存后写入。") // 外观损坏或不可用不能当作未曾保存。
                         + (background == null ? "壁纸暂不可读取。" : ""); // 壁纸接口异常只影响壁纸项。
+                if (resumedWrite) status += current != null && background != null ? "已重新读取保存状态，未自动重复提交。" : "保存结果暂不能完全核对，未自动重复提交。"; // 读失败不能宣称已核实旧写入的结果。
+                if (appearanceDirty() || wallpaperDirty() || pendingDirty()) status += "已保留尚未保存的选择。"; // 尚未取得磁盘基线的待恢复差异同样需要保留。
+                resumedWrite = resumedWrite && (current == null || background == null); // 完整读盘前继续标明旧保存结果未确认。
                 render(); // 即使暂时未挂载也更新本页模型的显示状态。
             });
         });
+    }
+
+    Bundle saveDraftState() { // 由自有 Activity 保存已确认的选项，不保存未确认的弹窗输入。
+        Bundle state = new Bundle(); // 只创建明确字段的模块记录，不透传来源 Bundle。
+        state.putInt("version", 1); // 版本不匹配时整份记录不用于恢复。
+        int[] appearance = saved == null ? pendingAppearance : ClientAppearanceDraft.capture(saved, draft); // 初读未结束时继续保留上一份有效恢复记录。
+        if (appearance != null) state.putIntArray("appearance", appearance.clone()); // 输出独立数组，避免窗口保存后又被调用方改动。
+        int[] background = savedWallpaper == null ? pendingWallpaper : new int[] {savedWallpaper.id(), wallpaper.id()}; // 用稳定壁纸编号保存基线和选择。
+        if (background != null) state.putIntArray("wallpaper", background.clone()); // 壁纸是否编辑由前后编号决定。
+        state.putInt("scroll", restoredScroll >= 0 ? restoredScroll : scroll == null ? 0 : scroll.getScrollY()); // 连续重建仍沿用未消耗的滚动锚点。
+        state.putBoolean("writing", saving || resumedWrite); // 恢复只用于对账，绝不能把此标记当作重新保存命令。
+        return state; // 不包含 Activity、Context、账号、标题或聊天记录。
+    }
+
+    void restoreDraftState(Bundle state) { // 仅在构造后、首次挂载前由自有窗口调用。
+        if (state == null || started) return; // 已开始读盘的页面不再混入其他窗口状态。
+        try { // 损坏的系统恢复记录只影响草稿恢复，不阻止模块页面显示。
+            if (state.getInt("version", 0) != 1) return; // 不把未知格式解释为当前字段。
+            int[] appearance = state.getIntArray("appearance"); // 只读取本模块写入的整数数组，不反序列化任意对象。
+            if (ClientAppearanceDraft.valid(appearance)) pendingAppearance = appearance.clone(); // 两组字段合法才等待最新基线进行差异合并。
+            int[] background = state.getIntArray("wallpaper"); // 壁纸使用独立的双编号记录。
+            if (background != null && background.length == 2 && ChatWallpaper.knownId(background[0]) != null && ChatWallpaper.knownId(background[1]) != null) pendingWallpaper = background.clone(); // 拒绝未知编号，不用默认壁纸伪装恢复成功。
+            restoredScroll = Math.max(0, state.getInt("scroll", 0)); // Android 在实际布局后再把锚点限制到可滚动范围。
+            resumedWrite = state.getBoolean("writing", false); // 不恢复 saving 状态，也不调用保存方法。
+        } catch (RuntimeException unavailable) { // 类型不匹配或解包失败时丢弃本次恢复的全部字段。
+            pendingAppearance = pendingWallpaper = null; // 避免部分坏状态与有效新基线混合。
+            restoredScroll = -1; // 无可信锚点时从顶部显示读取状态。
+            resumedWrite = false; // 不把无法核验的记录当成在途保存。
+            TotEntry.log("独立外观草稿恢复记录无效，改为重新读取设置。"); // 不输出状态原文或异常内容。
+        }
+        draft = ClientAppearanceDraft.restore(pendingAppearance, draft); // 合法草稿先用于首帧预览，磁盘基线仍未知，不能因此启用保存。
+        render(); // 挂载前重画待恢复主题，后续异步读盘只负责对账。
+    }
+
+    ClientTheme currentTheme() { // 供系统配置变化时同步窗口栏，不要求本页已经保存。
+        return ClientTheme.resolve(draft, systemDark()); // 使用此页当前实际预览的草稿和系统夜间位。
     }
 
     @Override protected void onDetachedFromWindow() { // 页面移除后不保留选项对话框。
@@ -92,8 +155,10 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
     }
 
     private void render() { // 从同一草稿重画经典平面设置，不修改任何持久化值。
-        int position = scroll == null ? 0 : scroll.getScrollY(); // 更改草稿或更新状态不把列表拉回顶部。
-        palette = ClientTheme.resolve(draft, systemDark()); // 统一使用自有窗口的配色契约。
+        int position = !busy && restoredScroll >= 0 ? restoredScroll : scroll == null ? 0 : scroll.getScrollY(); // 初读结束才消耗重建锚点，其余渲染保持当前滚动位置。
+        if (!busy) restoredScroll = -1; // 加载态没有完整设置行，不能提前丢弃待恢复位置。
+        palette = currentTheme(); // 页面与窗口栏统一使用本页草稿和系统昼夜解析结果。
+        recolor.accept(palette); // 预览、读盘对账和部分保存成功均同步系统栏，不调用全部保存成功回调。
         removeAllViews(); // 只替换本页创建的控件。
         setBackgroundColor(palette.page); // 整页保持不透明的平面底色。
         LinearLayout bar = new LinearLayout(getContext()); // 创建同一行的返回、标题和保存按钮。
@@ -102,6 +167,7 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
         bar.addView(button("返回", !saving, this::requestBack), -2, -2); // 页内返回与宿主可调用的返回入口共用保护。
         TextView title = text("外观", 20, palette.text); // 标题只展示当前设置页的名称。
         bar.addView(title, new LayoutParams(0, -2, 1f)); // 标题占余量，保存键在窄屏仍可用。
+        if (!busy && (saved == null || savedWallpaper == null || resumedWrite)) bar.addView(button("重新读取", true, () -> { if (!busy) readSettings(); }), -2, -2); // 未知基线可明确重试，只读对账且不重复提交保存。
         bar.addView(button("保存", !busy && (appearanceDirty() || wallpaperDirty()), this::save), -2, -2); // 无改动或正在读写时不能提交。
         line(this); // 以一像素分隔线标记标题栏边界。
         TextView notice = text(status, 13, palette.secondary); // 固定显示最新读写或草稿状态。
@@ -284,7 +350,8 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
     }
 
     private void edited() { // 确认选择不等于保存，恢复原值也不产生待写入操作。
-        status = appearanceDirty() || wallpaperDirty() ? "修改尚未保存。" : "没有待保存的修改。"; // 以值的差异决定提示。
+        status = appearanceDirty() || wallpaperDirty() || pendingDirty() ? "修改尚未保存。" : "没有待保存的修改。"; // 未能读盘的待恢复差异同样属于尚未保存的选择。
+        if (resumedWrite) status += "此前保存结果尚未确认，可重新读取核对。"; // 编辑另一类配置不能掩盖旧写入结果仍未知。
         render(); // 只更新本页；不向调用方发送已应用通知。
     }
 
@@ -297,15 +364,25 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
         return savedWallpaper != null && wallpaper != savedWallpaper; // 回到初读值等于没有新修改。
     }
 
+    private boolean pendingDirty() { // 初读或某类读失败时，旧窗口确认过的差异仍须参与离开保护。
+        if (pendingAppearance != null) { // 恢复入口已完整校验十整数协议，不能把这份草稿当作没有修改。
+            for (int field = 0; field < 5; field++) { // 逐项比较旧基线和旧草稿，不依赖尚未取得的新基线。
+                if (pendingAppearance[field] != pendingAppearance[field + 5]) return true; // 任一真实差异就需要确认放弃。
+            }
+        }
+        return pendingWallpaper != null && pendingWallpaper[0] != pendingWallpaper[1]; // 壁纸读失败时同样保留其待恢复选择。
+    }
+
     void requestBack() { // 工具栏和挂载方的系统返回可共用此入口。
-        if (saving || !isAttachedToWindow()) return; // 已开始的提交不能伪装成可取消，已离开时不再次导航。
-        if (!appearanceDirty() && !wallpaperDirty()) { // 没有草稿时直接交还导航。
+        if (saving || (busy && resumedWrite) || !isAttachedToWindow()) return; // 旧保存尚待串行初读对账时也不能伪装成可取消。
+        if (!appearanceDirty() && !wallpaperDirty() && !pendingDirty() && !resumedWrite) { // 未完成对账与待恢复差异也纳入离开判断。
             back.run(); // 由自有窗口处理返回，不触发宿主原生设置入口。
             return; // 不再创建无意义的确认对话框。
         }
-        show(new AlertDialog.Builder(platform(getContext(), palette.dark)).setTitle("放弃未保存的修改？") // 有草稿时先确认是否离开。
+        show(new AlertDialog.Builder(platform(getContext(), palette.dark)).setTitle(resumedWrite ? "保存结果尚未确认，仍要返回？" : "放弃未保存的修改？") // 已提交的写入不能宣称放弃即撤销。
+                .setMessage(resumedWrite ? "离开不会撤销已经提交的保存。重新打开后将再次读取实际设置。" : null) // 结果不明时明确说明返回与撤销的区别。
                 .setNegativeButton("继续编辑", null) // 取消返回时所有草稿保持原样。
-                .setPositiveButton("放弃并返回", (window, which) -> back.run()).create()); // 不写文件，返回后重开将重新读取真实配置。
+                .setPositiveButton(resumedWrite ? "返回" : "放弃并返回", (window, which) -> back.run()).create()); // 仅退出页面，不再写入或重复提交。
     }
 
     private static Appearance readAppearance() { // 工作线程调用；无法确认的记录不用于全量写回。
@@ -321,8 +398,8 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
     }
 
     private ChatWallpaper readWallpaper() { // 工作线程重新打开壁纸文件，不使用进程缓存冒充读盘。
-        try { // 正常缺失或坏记录按存储约定显示跟随主题。
-            return ChatWallpaperStore.load(storage); // 复用存储的冷读与显示回退规则。
+        try { // 确认缺失时允许默认模式，坏记录或读取失败保持未确认。
+            return ChatWallpaperStore.editable(storage); // 只有有效记录或可确认的新装缺失才建立编辑基线，读失败不套用展示回退值。
         } catch (RuntimeException | LinkageError failure) { // 存储接口异常不能显示为已读取。
             return null; // 仅这一项暂不可编辑。
         }
@@ -333,13 +410,7 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
             synchronized (Appearance.class) { // 排除本进程其他 Appearance 保存插入重读与写入之间。
                 Appearance latest = readAppearance(); // 以最新的磁盘快照保留非本次编辑字段。
                 if (latest == null) return null; // 不能确认最新值时不写入默认回退。
-                Appearance merged = new Appearance(latest.enabled, // 保留最近的总开关。
-                        edited.theme != base.theme ? edited.theme : latest.theme, // 只覆盖本页确实改变的主题。
-                        edited.incoming != base.incoming ? edited.incoming : latest.incoming, // 保留未编辑的接收色。
-                        edited.outgoing != base.outgoing ? edited.outgoing : latest.outgoing, // 保留未编辑的发送色。
-                        edited.radius != base.radius ? edited.radius : latest.radius, // 保留未编辑的圆角值。
-                        edited.clock != base.clock ? edited.clock : latest.clock, // 保留未编辑的时间档。
-                        latest.size); // 媒体尺寸始终取最近配置。
+                Appearance merged = ClientAppearanceDraft.merge(base, edited, latest); // 与重建恢复使用同一差异规则，保留最新未编辑字段。
                 AppearanceStore.Result result = merged.save(); // 由现有存储原子替换并重新打开文件逐项核对。
                 return result.verified() ? result.value : null; // 只回填从磁盘复核通过的快照。
             }
@@ -377,6 +448,8 @@ final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有�
         busy = saving = false; // 失败部分保留草稿，重试只写剩余改动。
         status = (appearance ? (confirmed != null ? "外观已保存并回读。" : "外观保存未能确认，草稿已保留。") : "") // 明确外观是否通过正式文件核对。
                 + (background != null ? (wallpaperOk ? "壁纸已保存并回读。" : "壁纸保存未能确认，草稿已保留。") : ""); // 明确壁纸结果，不掩盖部分成功。
+        if (resumedWrite) status += "此前保存结果尚未完全核对，可重新读取。"; // 当前已确认项不能掩盖重建前仍未知的其他写入结果。
+        if (pendingDirty()) status += "读取失败项的选择仍已保留。"; // 一类保存完成不能把另一类尚未恢复的差异说成已消失。
         render(); // 先展示可信回执，再交还应用通知。
         if (isAttachedToWindow() && (!appearance || confirmed != null) && (background == null || wallpaperOk)) applied.run(); // 本次所有待写项确认且页面仍有效时才通知挂载方。
     }

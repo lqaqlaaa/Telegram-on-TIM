@@ -28,9 +28,20 @@ public final class ClientWindow extends Activity { // 由选路器在宿主 Acti
     }
 
     @Override // 只建立系统 Activity 和模块自己的内容。
-    protected void onCreate(Bundle ignoredState) { // 不复用宿主先前保存的控件或 Activity 状态。
+    protected void onCreate(Bundle savedState) { // 只允许恢复模块定义的草稿，不复用宿主控件或 Activity 状态。
         boolean systemDark = isSystemDark(); // 在创建任何控件前得出当前系统明暗。
-        ClientTheme colors = ClientTheme.resolve(Appearance.current(), systemDark); // 使用和聊天、设置相同的模块色板。
+        Bundle appearanceState = null; // 只允许外观用途读取本模块的有限恢复记录。
+        Appearance firstAppearance = Appearance.current(); // 未取得合法草稿时沿用已经发布的主题。
+        if (appearance && savedState != null) { // 聊天用途不读取或恢复外观草稿。
+            try { // 外层和子记录的解包异常都不能阻止独立窗口创建。
+                appearanceState = savedState.getBundle("tot.appearance.draft"); // 只提取明确的模块子记录，不恢复系统内容树。
+                if (appearanceState != null && appearanceState.getInt("version", 0) == 1) firstAppearance = ClientAppearanceDraft.restore(appearanceState.getIntArray("appearance"), firstAppearance); // 合法差异只用于首帧配色，磁盘仍须随后核对。
+            } catch (RuntimeException invalidState) { // 损坏或错型记录仅取消这次恢复。
+                appearanceState = null; // 不把部分解包结果交给页面。
+                TotEntry.log("独立外观窗口未能解包草稿，将重新读取设置。"); // 固定说明不含恢复记录或宿主异常原文。
+            }
+        }
+        ClientTheme colors = ClientTheme.resolve(firstAppearance, systemDark); // 在系统主题和窗口底色首次设置前延续合法草稿配色。
         Resources.Theme clean = getResources().newTheme(); // 使用空主题避免 TIM 清单的窗口属性混进来。
         clean.applyStyle(colors.dark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar, true); // 用平台无标题主题提供基础窗口行为。
         getTheme().setTo(clean); // 覆盖系统事先给本 Activity 分配的宿主样式。
@@ -39,10 +50,12 @@ public final class ClientWindow extends Activity { // 由选路器在宿主 Acti
         root.setSaveFromParentEnabled(false); // 禁止把聊天或表单视图交给窗口状态自动保存。
         try { // 窗体设置、内容构造或立即读取失败时，不恢复 TIM 界面。
             configureWindow(); // 从本窗口的系统栏和键盘边距布局，不测量宿主页面。
-            applyBars(); // 内容挂载前先提供模块的不透明底色与系统栏外观。
+            applyColors(colors); // 内容挂载前按已校验的首帧主题设置不透明底色和系统栏。
             View content; // 成功和失败都放入同一个模块根。
             if (appearance) { // 设置只使用模块的配置存储。
-                content = new ClientAppearanceView(this, this::finish, this::applyBars); // 保存后同步系统栏，不重新加载页面。
+                ClientAppearanceView settings = new ClientAppearanceView(this, this::finish, this::applyBars, this::applyColors); // 颜色同步与全部保存成功分开，壁纸失败不阻止外观换色。
+                settings.restoreDraftState(appearanceState); // 挂载前恢复合法草稿预览，随后读取最新磁盘建立编辑基线。
+                content = settings; // 模块页完成恢复准备后才交给窗口挂载。
             } else { // 聊天仍经当前账号与当前会话门控，不打开宿主页面。
                 chat = TimStandaloneChat.prepare(this, getIntent(), this::finish); // 准备自有首屏及真实的只读数据源。
                 content = chat.view(); // 只从组合层拿新建的 TOT 页面根。
@@ -72,8 +85,14 @@ public final class ClientWindow extends Activity { // 由选路器在宿主 Acti
     }
 
     @SuppressWarnings("deprecation") // 旧系统需要直接指定系统栏颜色和可读性标志。
-    private void applyBars() { // 模块主题变化时同步窗口，不重造会话或设置。
-        ClientTheme colors = ClientTheme.resolve(Appearance.current(), isSystemDark()); // 总从最新已生效配置中取本窗口颜色。
+    private void applyBars() { // 系统配置或完整保存通知按当前页面主题同步，不重造会话或设置。
+        ClientTheme colors = root != null && root.getChildAt(0) instanceof ClientAppearanceView settings ? settings.currentTheme() : ClientTheme.resolve(Appearance.current(), isSystemDark()); // 外观页延续当前草稿，其他用途采用已发布配置。
+        applyColors(colors); // 复用与页面预览相同的窗口着色路径。
+    }
+
+    @SuppressWarnings("deprecation") // Android 8 至 10 仍由系统栏直接绘制指定颜色。
+    private void applyColors(ClientTheme colors) { // 明确色板不代表配置已保存，只同步本窗口的可见外观。
+        if (root == null || isDestroyed()) return; // 旧窗口销毁后到达的只读或保存回执不能再触碰窗口根。
         Window window = getWindow(); // 不访问原 TIM 页面。
         window.setBackgroundDrawable(new ColorDrawable(colors.page)); // 首次布局或弹层切换期间都只有不透明的模块底色。
         root.setBackgroundColor(colors.page); // 系统栏内边距使用同一个不透明底色。
@@ -117,6 +136,12 @@ public final class ClientWindow extends Activity { // 由选路器在宿主 Acti
     public void onConfigurationChanged(Configuration configuration) { // 若平台不重建本窗口，则同步自有颜色。
         super.onConfigurationChanged(configuration); // 保留 Android 的显示配置更新。
         if (root != null) applyBars(); // 刷新系统栏而不重取历史或重置设置草稿。
+    }
+
+    @Override // 只把模块外观草稿交给 Android，不保存聊天记录或宿主页面状态。
+    protected void onSaveInstanceState(Bundle state) { // 旋转、系统回收与多窗口重建共用同一受限记录。
+        super.onSaveInstanceState(state); // 根已禁止父级自动保存，仍履行 Activity 的生命周期契约。
+        if (appearance && root != null && root.getChildAt(0) instanceof ClientAppearanceView settings) state.putBundle("tot.appearance.draft", settings.saveDraftState()); // 仅设置页保存有限整数状态，不序列化其他页面内容。
     }
 
     @Override // 恢复时不采用上一实例保存的页面层级，不涉及 Android 截取的任务画面。

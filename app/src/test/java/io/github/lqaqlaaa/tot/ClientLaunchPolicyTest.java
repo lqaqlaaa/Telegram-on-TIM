@@ -78,4 +78,37 @@ public final class ClientLaunchPolicyTest { // 只测试纯 Java 规则，不构
         assertFalse(ClientLaunchPolicy.appearance(CARRIER, TIM, CARRIER, null, ACTION, true, false)); // 显式组件正确也不能替代包限定。
         assertFalse(ClientLaunchPolicy.appearance(CARRIER, TIM, CARRIER, TIM, null, true, false)); // 缺失动作不能当作模块设置请求。
     }
+
+    @Test // 专用动作即使仍指向旧真实载体，也必须进入模块拒绝保护。
+    public void reservedRecognizesModuleActionOnLegacyCarrier() { // 不依赖虚拟组件或成功取得的创建类名来识别旧模块请求。
+        assertTrue(ClientLaunchPolicy.reserved(new String(CARRIER), TIM, CARRIER, new String(ACTION))); // 按动作内容识别旧载体请求，不能要求字符串引用相同。
+        assertTrue(ClientLaunchPolicy.reserved(null, TIM, CARRIER, ACTION)); // 创建类名缺失时，专用动作仍足以触发拒绝保护。
+    }
+
+    @Test // 显式虚拟组件在动作丢失后仍不能落回宿主工厂。
+    public void reservedRecognizesVirtualComponentWithoutAction() { // 从独立字面量固定模块虚拟类名，不借生产常量生成预期。
+        String virtual = new String("io.github.lqaqlaaa.tot.ClientWindow"); // 构造值相同但引用独立的组件类名，覆盖按内容匹配。
+        assertTrue(ClientLaunchPolicy.reserved(null, new String(TIM), virtual, null)); // 没有动作和创建类名时，同包虚拟组件仍属于模块请求。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, TIM, virtual, null)); // 创建类名失配不能掩盖已经确认的虚拟组件标记。
+    }
+
+    @Test // 虚拟创建类在 Intent 整体缺失时也必须被拒绝保护识别。
+    public void reservedRecognizesVirtualLoadedClassWithoutIntent() { // 以组件包、组件类和动作全部缺失表示没有 Intent 的调用边界。
+        assertTrue(ClientLaunchPolicy.reserved(new String("io.github.lqaqlaaa.tot.ClientWindow"), null, null, null)); // 只凭已确认的虚拟创建类触发保护，不要求补出导航参数。
+    }
+
+    @Test // 模块拒绝保护不能误拦普通 TIM 设置、启动和聊天。
+    public void reservedAllowsOrdinaryTimRequests() { // 直接列出宿主正常请求，不复刻生产方法的布尔表达式。
+        assertFalse(ClientLaunchPolicy.reserved(CARRIER, TIM, CARRIER, null)); // 原生设置载体没有模块标记时继续普通 TIM 流程。
+        assertFalse(ClientLaunchPolicy.reserved("com.tencent.mobileqq.activity.SplashActivity", TIM, "com.tencent.mobileqq.activity.SplashActivity", "android.intent.action.MAIN")); // 普通桌面启动不属于模块专用请求。
+        assertFalse(ClientLaunchPolicy.reserved("com.tencent.mobileqq.activity.ChatActivity", TIM, "com.tencent.mobileqq.activity.ChatActivity", "com.tencent.mobileqq.action.CHAT")); // 普通聊天动作不触发模块拒绝保护。
+        assertFalse(ClientLaunchPolicy.reserved(null, null, null, null)); // 所有标记均缺失时不凭空认定模块请求。
+    }
+
+    @Test // 同名虚拟类位于其他包时不能单独充当本模块的组件标记。
+    public void reservedDoesNotMarkForeignPackageByComponentClassName() { // 固定无动作、无创建类标记，只检查显式组件的包限定。
+        String virtual = "io.github.lqaqlaaa.tot.ClientWindow"; // 用独立预期类名检出生产规则漏掉包名约束的回归。
+        assertFalse(ClientLaunchPolicy.reserved(null, QQ, virtual, null)); // 异包同类名不能命中同包虚拟组件标记。
+        assertFalse(ClientLaunchPolicy.reserved(null, null, virtual, null)); // 缺失组件包名也不能默认属于 TIM。
+    }
 }
