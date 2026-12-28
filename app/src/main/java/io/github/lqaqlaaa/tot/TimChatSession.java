@@ -16,6 +16,7 @@ final class TimChatSession { // 一次成功结果只代表一个已核对的宿
     private static final String TYPE = "key_chat_type"; // 对应 AIODelegate.c0 读取的 NT 会话类型。
     private static final String PEER = "key_peerId"; // 对应写入 AIOContact 的原始对端标识，不用数字 UIN 代替。
     private static final String NAME = "key_chat_name"; // 仅作为会话显示名，不参与目标判定。
+    private static final String NOTIFY_APP_ID = "key_notify_app_id"; // 仅使用 AIOMsgRepo.E0 普通分支实际读取的键，不猜其他别名。
     private static final int PRIVATE = 1; // NT 的普通私聊类型，不包含临时会话。
     private static final int GROUP = 2; // NT 的普通群聊类型，不包含频道。
     private static final Pattern UID = Pattern.compile("u_[a-zA-Z0-9_-]+"); // 私聊仅接宿主校验的 u_ 前缀及字符集，且后缀必须非空。
@@ -24,17 +25,28 @@ final class TimChatSession { // 一次成功结果只代表一个已核对的宿
     private final Object session; // 保留 AIOParam.u() 实际返回并验过的 AIOSession。
     private final String title; // 仅保存供自绘页显示的标题，不参与诊断输出。
     private final int chatType; // 对外仅返回已与会话对象核对相符的 1 或 2。
+    private final boolean roamAppIdPresent; // 单独保存输入键是否存在，不能把缺键与显式零值或空值混为一谈。
+    private final Object rawRoamAppId; // 仅在此快照内保留原始对象的类型和值，不转换、不打印或转存。
 
-    private TimChatSession(Object session, String title, int chatType) { // 只在构造和回查均成功后生成结果。
+    private TimChatSession(Object session, String title, int chatType, boolean roamAppIdPresent, Object rawRoamAppId) { // 只在会话回查成功后连同原始漫游参数状态生成结果。
         this.session = session; // 保存实际宿主会话而非输入参数或替代对象。
         this.title = title; // 保存接线端可直接使用的显示标题。
         this.chatType = chatType; // 固定已核验的正常会话类型。
+        this.roamAppIdPresent = roamAppIdPresent; // 固定此次导航的存在性，不在后续刷新时重新读取 Intent。
+        this.rawRoamAppId = rawRoamAppId; // 保留原始装箱类型，错型值不得经数值或字符串转换变成合法参数。
     }
 
     Object session() { return session; } // 交付真正的宿主会话对象，不访问历史或原版视图。
     String title() { return title; } // 提供显示标题；无名称时使用不含标识的类型标题。
     int chatType() { return chatType; } // 提供普通私聊或群聊类型，不暴露账号信息。
+    Long roamAppId() { return roamAppIdPresent && rawRoamAppId instanceof Long ? (Long) rawRoamAppId : null; } // 只接受原生 Long，显式零值原样保留，缺键、空值及其他数字类型均不补默认值。
 
+    String roamDiagnostic() { // 仅交付缺少漫游能力的固定原因，不输出原始类型名、数值或宿主异常。
+        if (!roamAppIdPresent) return "聊天导航缺少漫游应用标识，仅启用本地历史读取。"; // 缺键仍可构造本地会话，不伪造合法零值。
+        return roamAppId() == null ? "聊天导航的漫游应用标识类型不正确，仅启用本地历史读取。" : ""; // 显式空值也属错型；合法 Long 无此限制诊断。
+    }
+
+    @SuppressWarnings("deprecation") // 使用原始 Bundle getter 核对装箱类型，避免 getLong 的默认值掩盖缺键或错型。
     static TimChatSession fromIntent(ClassLoader loader, Intent intent) throws ReflectiveOperationException { // 只转换宿主已接收的一次导航，失败不返回伪会话。
         if (loader == null || intent == null) throw new Refusal("缺少宿主类加载器或导航参数。"); // 缺少必要输入时不反射、不接触宿主。
         try { // 宿主反射与参数解包异常统一转换为不含原数据的诊断。
@@ -42,7 +54,9 @@ final class TimChatSession { // 一次成功结果只代表一个已核对的宿
             Bundle extras = snapshot.getExtras(); // 只取导航附加参数，不查询任何已打开会话。
             if (extras == null) throw new Refusal("聊天导航没有会话参数。"); // 缺省参数不能作为有效私聊。
             requireChatRoute(snapshot, extras); // 先证明这是本版 TIM 的普通聊天路由，再接触宿主数据类。
-            return create(loader, normalize(extras)); // 仅把重新组装的白名单参数传给数据构造链。
+            boolean appIdPresent = extras.containsKey(NOTIFY_APP_ID); // 在规范化前记录真实键的存在性，旧群导航也不例外。
+            Object rawAppId = appIdPresent ? extras.get(NOTIFY_APP_ID) : null; // 仅读取该键原始值，不尝试默认值、别名或类型转换。
+            return create(loader, normalize(extras), appIdPresent, rawAppId); // 会话白名单与漫游原始状态分开传递，错型漫游参数不阻断本地会话。
         } catch (Refusal refusal) { // 保留明确的路由、类型或目标校验失败原因。
             throw refusal; // 此类异常只带下方固定文字，不附输入或宿主异常。
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 不向外传递可能包含对端标识的宿主错误。
@@ -88,14 +102,14 @@ final class TimChatSession { // 一次成功结果只代表一个已核对的宿
         if (type == null || (type != PRIVATE && type != GROUP)) throw new Refusal("该会话类型不属于普通私聊或群聊。"); // 禁止缺省、频道、临时与其他类型进入构造链。
         if (peer == null || !(type == PRIVATE ? UID : GROUP_ID).matcher(peer).matches()) throw new Refusal("缺少格式可核实的对端标识。"); // 核对完整目标原串，不用数值或标题回填 UID。
         String nick = extra(extras, legacy ? "uinname" : NAME, String.class); // 与旧群转换及新路由各自使用的显示名一致。
-        Bundle normalized = new Bundle(); // 只交付这三个白名单字段，不复制附带的原生对象或定位参数。
+        Bundle normalized = new Bundle(); // 只向会话构造链交付这三个白名单字段，漫游参数由会话快照另存。
         normalized.putInt(TYPE, type); // 保存已经严格校验的 NT 普通会话类型。
         normalized.putString(PEER, peer); // 保存已核对的 UID 或群号原串供构造和回查。
         normalized.putString(NAME, nick == null ? "" : nick); // 允许缺少昵称，但保持 AIOContact 的字符串参数非空引用。
         return normalized; // 只返回独占副本，原 Intent 与原 Bundle 均未被修改。
     }
 
-    private static TimChatSession create(ClassLoader loader, Bundle normalized) throws ReflectiveOperationException { // 重走已证实的数据构造，跳过 AIODelegate 的界面和业务服务步骤。
+    private static TimChatSession create(ClassLoader loader, Bundle normalized, boolean appIdPresent, Object rawAppId) throws ReflectiveOperationException { // 重走已证实的数据构造，并独立携带导航漫游参数而不触发业务服务。
         Class<?> contactClass = Class.forName("com.tencent.aio.data.AIOContact", false, loader); // 用宿主类加载器解析真正的对端数据类型。
         Class<?> sessionClass = Class.forName("com.tencent.aio.data.AIOSession", false, loader); // 用同一加载器解析宿主会话类型。
         Class<?> paramClass = Class.forName("com.tencent.aio.data.AIOParam", false, loader); // 定位宿主取回 AIOSession 的公开数据接口。
@@ -121,7 +135,7 @@ final class TimChatSession { // 一次成功结果只代表一个已核对的宿
         Object actualGuild = member(contactClass, "h", String.class).invoke(target); // 核实返回值仍为无频道上下文的普通会话。
         if (!Integer.valueOf(type).equals(actualType) || !peer.equals(actualPeer) || !"".equals(actualGuild)) throw new Refusal("返回会话的类型或目标与导航不一致。"); // 逐项比对实值，任何不符都不交付会话。
         String display = nick.trim().isEmpty() ? (type == GROUP ? "群聊" : "私聊") : nick; // 无显示名时提供类型标签，不用账号标识作为标题。
-        return new TimChatSession(actual, display, type); // 只有通过真实返回值校验才交付给主线组合。
+        return new TimChatSession(actual, display, type, appIdPresent, rawAppId); // 通过会话回查后保存原导航的漫游输入，缺失或错型不丢弃可用本地会话。
     }
 
     private static Method member(Class<?> owner, String name, Class<?> result, Class<?>... args) throws ReflectiveOperationException { // 精确匹配已核实的公开实例方法，无其他签名回退。

@@ -111,4 +111,75 @@ public final class ClientLaunchPolicyTest { // 只测试纯 Java 规则，不构
         assertFalse(ClientLaunchPolicy.reserved(null, QQ, virtual, null)); // 异包同类名不能命中同包虚拟组件标记。
         assertFalse(ClientLaunchPolicy.reserved(null, null, virtual, null)); // 缺失组件包名也不能默认属于 TIM。
     }
+
+    @Test // 只有原设置请求完全匹配且四项执行门禁全部成立时才允许转换。
+    public void transitionAcceptsExactRequestWithEveryGuardReady() { // 使用值相同但引用独立的输入，直接检验生产新入口。
+        assertTrue(ClientLaunchPolicy.transition(new String(CARRIER), new String(TIM), new String(CARRIER), new String(TIM), new String(ACTION), true, false, true, true, true, true)); // 加载器相同、无额外输入且保护、审批、主线程和载体均可用。
+    }
+
+    @Test // 四项执行门禁全部开放也不能放宽原设置请求的五个身份条件。
+    public void transitionRejectsEachWrongIdentityField() { // 每个反例只替换一个身份字段，其余参数固定为合法值。
+        assertFalse(ClientLaunchPolicy.transition(OTHER_CLASS, TIM, CARRIER, TIM, ACTION, true, false, true, true, true, true)); // 实际加载类只有前缀相同也必须拒绝转换。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, QQ, CARRIER, TIM, ACTION, true, false, true, true, true, true)); // 组件包名错误时不能由正确的包限定补救。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, OTHER_CLASS, TIM, ACTION, true, false, true, true, true, true)); // 组件类名失配时不能由正确的加载类补救。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, QQ, ACTION, true, false, true, true, true, true)); // 显式组件正确也不能忽略冲突的包限定。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION + ".OTHER", true, false, true, true, true, true)); // 动作只有前缀相同不能视为模块设置请求。
+    }
+
+    @Test // 四项执行门禁不能为缺失的身份字段补出默认值。
+    public void transitionRejectsEachMissingIdentityField() { // 分别置空五个必填字段，直接调用生产接口检查拒绝且不抛异常。
+        assertFalse(ClientLaunchPolicy.transition(null, TIM, CARRIER, TIM, ACTION, true, false, true, true, true, true)); // 缺少实际加载类时拒绝转换。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, null, CARRIER, TIM, ACTION, true, false, true, true, true, true)); // 缺少组件包名时不能默认指向 TIM。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, null, TIM, ACTION, true, false, true, true, true, true)); // 缺少组件类名时不能沿用加载类代替。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, null, ACTION, true, false, true, true, true, true)); // 缺少包限定时不能只凭组件放行。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, null, true, false, true, true, true, true)); // 缺少专用动作时不能转入模块窗口。
+    }
+
+    @Test // 完整身份和全部执行门禁不能掩盖加载器或额外输入失配。
+    public void transitionRejectsEachInvalidInputFlag() { // 每次只改变一个原设置入口标志，不在测试中拼装生产谓词。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION, false, false, true, true, true, true)); // 加载器不同必须拒绝，不能以载体可用代替一致性。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION, true, true, true, true, true, true)); // 任何额外输入都使纯设置请求不再符合合同。
+    }
+
+    @Test // 四个新增门禁各自独立生效，任意一项关闭都必须阻止转换。
+    public void transitionRejectsEachUnavailableExecutionGuard() { // 每个反例只关闭一个门禁，其余请求与执行条件全部合法。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION, true, false, false, true, true, true)); // 两层保护未就绪时拒绝转换。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION, true, false, true, false, true, true)); // 未获发布审批时，即使保护已就绪仍拒绝转换。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION, true, false, true, true, false, true)); // 非主线程时拒绝转换，不能由审批替代线程条件。
+        assertFalse(ClientLaunchPolicy.transition(CARRIER, TIM, CARRIER, TIM, ACTION, true, false, true, true, true, false)); // 载体不可用时拒绝转换，不能忽略最后一个门禁。
+    }
+
+    @Test // 标记类别是动作丢失后的独立身份合同，名称不能随内部重构改变。
+    public void markerMatchesIndependentCategoryContract() { // 用独立字面量固定生产标记，不从其他生产常量拼出预期。
+        assertEquals("io.github.lqaqlaaa.tot.category.PRIVATE_APPEARANCE", ClientLaunchPolicy.MARKER); // 精确锁定实际 Intent 类别名称，防止生产者和识别者同步改错后测试失效。
+    }
+
+    @Test // 真实载体上的动作丢失或被改写后，独立类别仍必须保留模块拒绝身份。
+    public void reservedMarkerSurvivesMissingOrWrongAction() { // 不使用虚拟类名或正确模块动作，保证结果只能来自类别标记。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, TIM, CARRIER, null, true)); // 动作缺失时不能把带标记的设置请求放回原生载体。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, TIM, CARRIER, "android.intent.action.MAIN", true)); // 动作被改成普通启动动作也必须继续触发模块拒绝保护。
+    }
+
+    @Test // 组件未准备好或身份失配不能撤销已经存在的模块类别标记。
+    public void reservedMarkerSurvivesEachMissingOrWrongComponentField() { // 固定动作缺失，分别改变组件字段而不借助其他模块身份。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, null, null, null, true)); // 组件整体缺失时仍须识别标记，不能进入隐式原生启动。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, null, CARRIER, null, true)); // 单独缺失组件包名时仍维持模块拒绝身份。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, TIM, null, null, true)); // 单独缺失组件类名时仍维持模块拒绝身份。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, QQ, CARRIER, null, true)); // 错误组件包名只会使后续验证失败，不能把带标记请求当成普通外包请求。
+        assertTrue(ClientLaunchPolicy.reserved(CARRIER, TIM, OTHER_CLASS, null, true)); // 错误组件类名不能绕开类别触发的拒绝保护。
+    }
+
+    @Test // 除独立类别外所有身份均缺失时，仍不能把模块请求交回原生创建。
+    public void reservedMarkerAloneIdentifiesModuleRequest() { // 明确检验只有 marked 的边界，不依赖加载类、组件或动作。
+        assertTrue(ClientLaunchPolicy.reserved(null, null, null, null, true)); // 标记本身足以归入拒绝保护，但不表示允许转换或启动。
+    }
+
+    @Test // 没有独立类别或其他模块身份时，五参接口不能误拦普通导航。
+    public void reservedWithoutMarkerLeavesOrdinaryAndForeignRequestsUnmarked() { // 直接列举普通请求并调用生产五参接口，不复刻身份判断表达式。
+        assertFalse(ClientLaunchPolicy.reserved(CARRIER, TIM, CARRIER, null, false)); // 无动作和类别的 TIM 真实载体保持普通宿主身份。
+        assertFalse(ClientLaunchPolicy.reserved(CARRIER, TIM, CARRIER, "android.intent.action.MAIN", false)); // 普通启动动作不能单独被认作模块请求。
+        assertFalse(ClientLaunchPolicy.reserved(CARRIER, QQ, CARRIER, null, false)); // 外包真实载体在没有模块身份时不应被误标。
+        assertFalse(ClientLaunchPolicy.reserved(null, QQ, "io.github.lqaqlaaa.tot.ClientWindow", null, false)); // 外包组件即使类名与旧虚拟目标相同也不构成模块标记。
+        assertFalse(ClientLaunchPolicy.reserved(null, null, null, null, false)); // 所有身份与类别都缺失时不凭空生成模块请求。
+    }
 }
