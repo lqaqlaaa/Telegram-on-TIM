@@ -43,6 +43,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
     private int wanted, nearest; // 目标纵坐标和真实控件在原行内能到达的最近位置。
     private int drawX, drawY, drawWidth, drawHeight; // 只为可见热区已完成转交的来源保存绘制几何。
     private boolean closed, placed, ready, drawing, keepRelay; // 区分永久解绑、本帧保留、候选可用、覆盖绘制与转交续用。
+    private boolean slotDrawing; // 仅标记已提交覆盖图来自原生折叠槽，绝不作为通过交付核验的缓存。
     private AvatarRail leader; // 同段来源失效时立即恢复关联行，不保留脱离列表的头像。
     private Relay relay, gesture; // 分别是本行借出的热区和原头像正在接收的代理手势。
 
@@ -197,6 +198,31 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
         return true; // 视口外的挂接头像仍可沿同一连续段跟随。
     }
 
+    private boolean delivered() { // 仅核验本行已被宿主实际填充的折叠头像，不改变可见性或尺寸。
+        try { // 此检查也会在原始触摸分发中调用，宿主异常不得传出。
+            if (Build.VERSION.SDK_INT < 29 || closed || layer == null || layer.nativeOnly() || !position.joinTop()) return false; // 仅允许支持代理回读且未启用触摸探索的接收中尾行。
+            if (avatar == null || avatar.getVisibility() != View.INVISIBLE || !avatar.isAttachedToWindow() || !row.isAttachedToWindow() || !layer.list.isAttachedToWindow()) return false; // 不能借用已离窗、回收或被移除的来源。
+            if (item == null || item.getParent() != layer.list || !inside(row, item) || !inside(bubble, row) || !bubble.isShown() || !inside(avatar, row)) return false; // 同时核实列表、行及气泡未被复用到别处。
+            if (inside(avatar, bubble) || inside(bubble, avatar) || SenderHeader.avatar(row) != avatar) return false; // 只接收当前原生定位器确认的独立头像外框。
+            if (!(avatar.getParent() instanceof View frame) || frame.getId() != SenderHeader.AVATAR_SLOT || frame.getHeight() != 1 || !frame.isShown()) return false; // 仅匹配宿主的单像素折叠槽，不能绕过整行或祖先隐藏。
+            View photo = avatar.findViewById(SenderHeader.AVATAR_IMAGE); // 只检查原生图片节点的布局与显示许可。
+            if (!(photo instanceof ImageView image) || image.getParent() != avatar || !image.isAttachedToWindow() || image.getVisibility() != View.VISIBLE || image.getDrawable() == null) return false; // 父框不可见时不能用图片的聚合可见性判断自身状态。
+            int minimum = Math.max(2, Math.round(16f * avatar.getResources().getDisplayMetrics().density)); // 仅作过小占位的拒绝下限，绘制始终使用控件原尺寸。
+            if (avatar.getWidth() < minimum || avatar.getHeight() < minimum || avatar.getWidth() != avatar.getMeasuredWidth() || avatar.getHeight() != avatar.getMeasuredHeight()) return false; // 未测量、仍在收缩或只剩一像素的外框一律不画。
+            if (image.getWidth() < minimum || image.getHeight() < minimum || image.getWidth() > avatar.getWidth() || image.getHeight() > avatar.getHeight()) return false; // 不使用微小图标、无尺寸内容或超出外框的图片。
+            if ((!avatar.isClickable() && !avatar.isLongClickable()) || (avatar.isPressed() && gesture == null) || frame.hasFocus()) return false; // 必须能原生处理操作，且不移动已有的原位按压或键盘焦点。
+            if (avatar.isAccessibilityFocused() || image.isAccessibilityFocused() || frame.isAccessibilityFocused()) return false; // 保留辅助焦点所属节点的原始位置。
+            for (View v = image; v != layer.list; ) { // 连同折叠外框检查当前完整父链，拒绝主动透明和变换中的分支。
+                if (!(v.getAlpha() > 0f) || !v.isEnabled() || !flat(v) || (v.getAnimation() != null && !v.getAnimation().hasEnded())) return false; // 禁用和动画期间不能用静态热区代替实际交互。
+                if (!(v.getParent() instanceof View parent)) return false; // 中途脱离列表时不再沿用当前来源。
+                v = parent; // 只向上核对本行，不搜索其他头像。
+            }
+            return AvatarDelivery.ready(row, bubble, avatar); // 最后由主线确认绑定身份及原生填充，非空图片或外框标签不构成交付证明。
+        } catch (RuntimeException | LinkageError ignored) { // 控件或交付接口临时不可用时保守退出。
+            report(8192, "头像：当前折叠外框无法核实原生交付，已跳过转交。"); // 只报告失败类型，不记录视图或身份。
+            return false; // 不允许用缓存照片或上一轮来源填补。
+        }
+    }
     private static boolean flat(View v) { // 等长矩形允许平移，但不能直接套用于旋转或缩放。
         return v.getScaleX() == 1f && v.getScaleY() == 1f && v.getRotation() == 0f && v.getRotationX() == 0f && v.getRotationY() == 0f; // 动画只影响当前分支。
     }
@@ -274,8 +300,10 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
         if (y != writtenY) carrier.setTranslationY(writtenY = y); // 相对位移不变时不驱动新帧。
     }
 
-    private boolean linked() { // 覆盖图仅在同一帧仍有真实来源时有效。
-        return drawing && hasPhoto() && !layer.nativeOnly() && carrier != null && writtenX != 0f && carrier.getTranslationX() == writtenX && carrier.getTranslationY() == writtenY && avatar.isEnabled() && avatar.getWidth() == drawWidth && avatar.getHeight() == drawHeight; // 失去真实控件、位移或尺寸即撤回。
+    private boolean linked() { // 退场、实际绘制与每一次转交事件共同复查来源，不能只信上帧标记。
+        if (!drawing || layer == null || layer.nativeOnly() || avatar == null || !avatar.isEnabled() || avatar.getWidth() != drawWidth || avatar.getHeight() != drawHeight) return false; // 失去绑定、控件尺寸或无障碍许可立即停止覆盖。
+        if (slotDrawing) return delivered(); // 折叠路径从不要求原生显现或屏外停放，只认此刻仍可证明的交付。
+        return hasPhoto() && carrier != null && writtenX != 0f && carrier.getTranslationX() == writtenX && carrier.getTranslationY() == writtenY; // 可见来源仍要求真实头像及本模块持有的避让位移。
     }
 
     private final class Relay extends TouchDelegate { // 每个接收行只管理一个可见分段的热区。
@@ -353,6 +381,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
     private void stopDrawing() { // 切回真实头像时撤下旧覆盖图。
         if (!drawing) return; // 普通行不触发额外重绘。
         drawing = false; // 立即让旧热区失效。
+        slotDrawing = false; // 不向下一次原生定位或下一轮绑定传递隐藏来源资格。
         if (layer != null) layer.invalidate(); // 删除图像，即使目标位置未变。
     }
 
@@ -468,7 +497,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 if (b.relay != null && (b.relay.source != b.leader || !b.relay.owned())) return false; // 剩余分段必须仍归同一来源和原行所有。
                 if (b.carrier != null && (!b.hasPhoto() || !b.avatar.isEnabled() || !b.carrier.isEnabled() || b.branch() != b.carrier || b.carrier.getTranslationX() != b.writtenX || b.carrier.getTranslationY() != b.writtenY || b.interaction() != AvatarBounds.Motion.FOLLOW)) return false; // 先验真实头像，再保护禁用状态、按压、焦点和位移所有权。
                 if (b.leader == b) { // 只有仍在成员表中的真实代表能使末帧继续有效。
-                    if (b.carrier == null || (b.drawing && !b.linked())) return false; // 代表已丢失外槽或覆盖绘制失去依据时不得冻结。
+                    if (b.drawing ? !b.linked() : b.carrier == null) return false; // 折叠来源没有可平移外槽，退场保留也必须由本轮交付和有效覆盖关系证明。
                     live = true; // 至少还有一处已核实的原生或跨行头像。
                 }
             }
@@ -670,7 +699,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             }
         }
 
-        private boolean install(AvatarRail source, int width) { // 完整覆盖后先试装，全部回读成功才改变旧手势或坐标。
+        private boolean install(AvatarRail source, int width, int height, boolean folded) { // 全段试装后按本次来源类型与实测几何复核，再交接旧手势。
             if (Build.VERSION.SDK_INT < 29 || used == 0) return false; // 低版本无法公开核实代理所有权，保持原生交互。
             boolean verified = false; // 所有目标确认前的退出都需要撤销试装。
             try { // 旧代理在整个可失败阶段保持原始几何与手势归属。
@@ -686,7 +715,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                         dest.row.setTouchDelegate(part.next); // 暂不发布到行绑定，试装代理不能通过事件归属检查。
                     }
                 }
-                if (source.layer != this || !source.hasPhoto() || !source.avatar.isEnabled() || nativeOnly()) return false; // 安装引发解绑、图片撤销或辅助切换时不能交接。
+                if (source.layer != this || nativeOnly() || !(folded ? source.delivered() : source.hasPhoto())) return false; // 试装之后再次核验交付，任何失效均先回滚，不借旧绑定。
+                if (!source.avatar.isEnabled() || source.avatar.getWidth() != width || source.avatar.getHeight() != height) return false; // 禁用、重布局或缩成占位时不发布旧热区。
                 for (int i = 0; i < used; i++) { // 所有安装完成后再统一回读，避免后装分段替换先装分段。
                     Segment part = segments.get(i); // 成功条件包括当前行和原生来源两端。
                     AvatarRail dest = part.dest; // 用行实例而非消息数据校验绑定。
@@ -715,8 +745,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             return true; // 完整转交后才允许绘制覆盖头像。
         }
 
-        private boolean forward(AvatarRail source, int start, int end) { // 完整覆盖可见热区后才允许绘制跨行图像。
-            if (overlayBlocked || Build.VERSION.SDK_INT < 29 || (!source.avatar.isClickable() && !source.avatar.isLongClickable())) return false; // 无法安全转交时贴近最近原生位置。
+        private boolean forward(AvatarRail source, int start, int end, boolean folded) { // 可见与折叠来源都须覆盖全部可见触控范围。
+            if (overlayBlocked || Build.VERSION.SDK_INT < 29 || (folded && !source.delivered()) || (!source.avatar.isClickable() && !source.avatar.isLongClickable())) return false; // 每个落点都须确认折叠来源仍有效，并可转交给原生入口。
             int x = source.homeX, y = source.wanted; // 以列表为统一坐标系。
             int w = source.avatar.getWidth(), h = source.avatar.getHeight(); // 使用本帧真实头像外框尺寸。
             if (x < viewport.left || (long) x + w > viewport.right) return false; // 不在横向滑动露出的操作面板上建立代理。
@@ -734,7 +764,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                     if (!plan(source, dest, cursor, until)) return false; // 任一行拒绝即丢弃计划，已生效的备用热区保持不动。
                     cursor = until; // 只按已通过预检的范围推进。
                 }
-                if (cursor != bottom || !install(source, w)) return false; // 触底以前绝不写代理，安装失败完成回滚后才选择备用位置。
+                if (cursor != bottom || !install(source, w, h, folded)) return false; // 缺失分段、交付撤销或实测尺寸变化时整次不提交。
             } finally { // 不跨帧引用来源、旧代理或接收行。
                 while (used > 0) { // 复用空槽，不为逐像素滚动分配临时对象。
                     Segment part = segments.get(--used); // 倒序收回本次全部暂存段。
@@ -743,7 +773,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 }
                 staging = false; // 允许备用尝试从空计划开始。
             }
-            if (!source.drawing || source.drawX != x || source.drawY != y || source.drawWidth != w || source.drawHeight != h) invalidate(); // 图像新增或几何改变时才主动刷新。
+            if (!source.drawing || source.slotDrawing != folded || source.drawX != x || source.drawY != y || source.drawWidth != w || source.drawHeight != h) invalidate(); // 原生与折叠来源交接时，即使位置一致也要更新覆盖层。
+            source.slotDrawing = folded; // 只在全程热区通过后发布本帧来源类型，供实际绘制和每次触摸复查。
             source.drawX = x; // 与热区一致的头像栏位置。
             source.drawY = y; // 贴组尾或视口底边。
             source.drawWidth = w; // 绘制前再次核对宽度。
@@ -752,7 +783,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             return true; // 接下来才允许避让原生位置。
         }
 
-        private boolean nearby(AvatarRail source, int start, int end, long nativeGap) { // 精确位置跨越行间隙时，优先在同一段内贴近目标，而非跳回组首。
+        private boolean nearby(AvatarRail source, int start, int end, long nativeGap, boolean folded) { // 精确位置跨越空隙时保留同一来源类型，不允许隐身头像转原生路径。
             if (overlayBlocked || Build.VERSION.SDK_INT < 29) return false; // 无法安全转交时只使用原生路径。
             int wanted = source.wanted; // 保存原锚点，失败不得影响真实头像的原生回退。
             int height = source.avatar.getHeight(); // 按完整头像热区检查可用高度。
@@ -767,9 +798,25 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 source.wanted = (int) y; // 与后续触摸和绘制共用同一坐标。
                 nativeGap = gap; // 后续行只有更接近目标才可替换。
             }
-            if (best >= 0 && forward(source, best, best)) return true; // 同样必须通过空闲性、原生代理及整段覆盖核验。
+            if (best >= 0 && forward(source, best, best, folded)) return true; // 单行备用落点也必须重新核验相同来源及完整热区。
             source.wanted = wanted; // 失败不发布任何备选位置。
             return false; // 调用方统一归还未完成的热区。
+        }
+        private AvatarRail tailSource(int start, int end, AvatarRail first, int bottom) { // 只处理已经按屏幕相邻和双向接边划定的本段。
+            for (int i = end; i >= start; i--) { // 优先当前可见的末条，向上回查已挂接的中间条。
+                AvatarRail candidate = at(i); // 不向上越过组首、未知模板或另一会话。
+                if (!candidate.position.joinTop() || candidate.itemTop >= viewport.bottom || candidate.itemBottom <= viewport.top) continue; // 单条、组首及仍挂接但已滚出视口的行不能借出隐藏头像。
+                if (candidate.avatar == null || candidate.avatar.getVisibility() != INVISIBLE) continue; // 不把不存在、彻底移除或另有原生显示的头像当成折叠候选。
+                candidate.restoreOffset(); // 若上一帧仍是可见来源，仅归还自己写入的偏移，不清理仍有效的同一行触摸代理。
+                if (!candidate.delivered()) continue; // 每帧都向主线核验本行、本气泡和当前外框，绝不凭旧图推断。
+                long y = AvatarBounds.anchor(first.itemTop, first.bubbleTop, bottom, viewport.top, viewport.bottom, candidate.avatar.getHeight()); // 用实测外框高度跟随可见底部及真实组尾。
+                if (y == AvatarBounds.HIDDEN) continue; // 气泡已无交集时不设隐形入口。
+                localTop(candidate.avatar); // 仅刷新当前列表坐标缓冲，不用一像素槽推断头像尺寸。
+                candidate.homeX = xy[0] - listX; // 横向位置来自真实外框，不猜测头像栏宽度。
+                candidate.wanted = (int) y; // 交给原有跨行热区核验，不能自行扩张点击区域。
+                return candidate; // 每段只选一个已验证的原生来源。
+            }
+            return null; // 直入长组却尚无可靠交付时宁缺勿借。
         }
         private void place(int start, int end, AvatarRail first, AvatarRail last) { // 当前连续段所有候选共用组首和组尾边界。
             boolean separate = nativeOnly(); // 触摸探索时保留每个原生节点，只移动真实控件。
@@ -822,18 +869,25 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                     distance = gap; // 不读取身份或比较图像。
                 }
             }
-            if (source == null) { // 没有可以安全移动的原生照片时不制造占位。
-                for (int i = start; i <= end; i++) at(i).clearRelay(); // 确认整组无来源后才撤销旧热区，包括已独立预排的空框行。
+            boolean folded = source == null && !outside && !separate && !overlayBlocked && Build.VERSION.SDK_INT >= 29; // 原生候选始终优先，触摸探索、交互保护或离屏时不借隐藏来源。
+            if (folded) source = tailSource(start, end, first, bottom); // 仅在本帧同组可见中尾行中反向查找已交付的外框。
+            boolean cross = source != null && !separate && distance != 0 && (forward(source, start, end, folded) || nearby(source, start, end, distance, folded)); // 两种来源共用完整热区预检、试装及回滚。
+            if (source == null || (folded && !cross)) { // 折叠外框不能用原位回退，实际转交失败就不画。
+                for (int i = start; i <= end; i++) at(i).clearRelay(); // 仅在精确及备用路径均未完成时撤回旧代理。
                 if (first.bubbleTop < viewport.bottom && bottom > viewport.top) unsettled = true; // 仅为实际可见的缺图段申请补查。
                 if (first.bubbleTop < viewport.bottom && bottom > viewport.top) report(8, "头像：当前段暂无可移动的已加载头像，保留原生控件并等待后续布局。"); // 只报告首次实际未命中。
                 return; // 帧尾归还未使用的位移，只允许本次绑定剩余的补查机会。
             }
-            boolean cross = !separate && distance != 0 && (forward(source, start, end) || nearby(source, start, end, distance)); // 先对齐组尾，失败后只允许更近且整块可操作的落点。
             if (!cross && (distance == Long.MAX_VALUE || source.nearest >= viewport.bottom || (long) source.nearest + source.avatar.getHeight() <= viewport.top)) separate = true; // 原生代表落在视口外或无法容纳时，不能把组内其他可见入口移走。
             for (int i = start; i <= end; i++) { // 全段核验后才统一提交视觉和触摸位置。
                 AvatarRail b = at(i); // 包括仅接收点击的无头像行。
                 if (!cross || !b.keepRelay) b.clearRelay(); // 任一热区失败则成组撤销已装部分。
                 if (!cross || b != source) b.stopDrawing(); // 保证同段最多一张覆盖图。
+                if (folded && b == source) { // 来源也可能接收自己的触摸分段，不能调用会撤销代理的整行重置。
+                    b.leader = b; // 只在本轮已验证的连续段中担任代表。
+                    b.placed = true; // 即使没有原生平移外槽，帧尾也须保留刚提交的覆盖图和同一行热区。
+                    continue; // 不移动、不强显、不改一像素槽的布局。
+                }
                 if (!b.ready && (separate || b.placed)) continue; // 独立预排的空外框和受保护的原生按压不接受避让。
                 b.leader = separate ? b : source; // 记录真实代表，回收时区分来源、热区承接行和普通同组行。
                 b.placed = true; // 只有提交的热区或原生位移才允许保留。
@@ -848,7 +902,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 }
                 b.shift(!separate && (cross || b != source)); // 只对已由可操作代表替代的入口做整体避让。
             }
-            if (cross) report(1, "头像：已在组尾或可视底附近定位，可见热区已转交原生头像。"); // 既包含精确对齐，也包含同组安全单行落点。
+            if (folded) report(4096, "头像：已复核当前连续组的原生交付，在可见尾部附近转交头像和触摸。"); // 仅在真实来源和整块热区均提交后提示一次。
+            else if (cross) report(1, "头像：已在组尾或可视底附近定位，可见热区已转交原生头像。"); // 常规可见原生头像继续走原来的覆盖路径。
             else if (separate) report(16, "头像：触摸探索、独立交互或空间限制，保留各行原生入口并在行内定位。"); // 说明没有合并的原因。
             else if (distance != 0) report(2, "头像：跨行热区无法完整转交，已采用最接近目标的原生位置。"); // 触摸冲突不再导致全段停用。
             else report(32, "头像：已用原生控件对齐组尾或可视底，保留原生点击与长按。"); // 不将单纯注册监听误报为实际对齐。

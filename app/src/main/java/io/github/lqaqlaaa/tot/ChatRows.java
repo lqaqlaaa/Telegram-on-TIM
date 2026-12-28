@@ -30,7 +30,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
     private static final class Frame { // 仅在一次同步的整行绑定期间保留视图关系。
         final View root; // 本次真正的宿主行根。
         final Frame previous; // 嵌套绑定返回后恢复外层收集目标。
-        final WeakReference<Object> expected; // 仅同步回调期间按引用匹配，不强持有或复制消息数据。
+        WeakReference<Object> expected; // 仅同步回调期间按引用匹配，不强持有或复制消息数据。
         WeakReference<View> sameName; // 仅在同持有者、同一消息的局部重绑中延续已证实的控件身份。
         SenderHeader.Probe probe; // 仅在原生本轮绑定期间核对昵称控件是否刚被填充，不复制名称。
         TextBinding text; // 仅接收本次普通文字回调交付的排版快照。
@@ -70,7 +70,23 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         ChatRows adapter = new ChatRows(loader, holder, factory, style); // 方法全部核验后才注册单一行回调。
         if (XposedBridge.hookMethod(bind, adapter) == null) throw new IllegalStateException(); // 没有注册回执不能宣称安装完成。
         installed = adapter; // 允许独立换肤回调查到同一个弱索引。
+        AvatarDelivery.install(loader); // 可选的长组头像观察独立降级，不改变本来的整行样式开关。
         TotEntry.log("聊天行绑定已就绪，等待文字、引用、媒体或表情控件。"); // 区分注册成功与实际布局完成。
+    }
+
+    static WeakReference<Object> avatarTicket(Object item) throws Exception { // 只将当前接收行的弱身份票据交给原生头像观察器。
+        ChatRows adapter = installed; // 只向已完成安装的主进程开放。
+        Frame frame = adapter == null ? null : adapter.top; // 仅在同步整行栈中接受头像填充，防止跨行异步回填。
+        if (frame == null || item == null || frame.expected.get() != item) return null; // 拒绝嵌套行及已失效的消息项。
+        if ((boolean) adapter.self.invoke(item)) return null; // 发送侧不需要额外的连续头像。
+        return frame.expected; // 不把消息对象或发送者身份保存在头像索引里。
+    }
+
+    static boolean avatarOwner(View row, View target, WeakReference<Object> ticket) { // 预绘制及触摸时再次核对头像的行根归属。
+        ChatRows adapter = installed; // 只允许现行入口确认，旧实例不能代替它作答。
+        if (adapter == null || ticket == null || !live(row, target)) return false; // 核对主线程、持有者、实时项目及装饰归属。
+        WeakReference<Object> current = adapter.items.get(row); // 反射完成后再取票据，排除中途换绑。
+        return current != null && AvatarProof.owns(ticket.get(), current.get(), ticket, current); // 要求同一消息实例且同一连续绑定链。
     }
 
     static boolean contains(View root, View child) { // 不依赖控件已上屏或约定嵌套深度。
@@ -100,6 +116,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
             WeakReference<Object> previous = items.get(view); // 同一持有者可能先切换当前项，再执行整行回调。
             if (prior != null && prior.get() == param.thisObject && param.args[1] != null && previous != null && previous.get() == param.args[1] && current.invoke(param.thisObject) == param.args[1]) { // 仅局部更新可延续原有控件信号。
                 frame.text = old != null ? old : waiting; // 相同持有者和消息才可交接，已经挂入的正文优先。
+                frame.expected = previous; // 仅精确同项更新可延续现图凭证，补查仍用全新的持有者票据。
                 frame.sameName = confirmed.get(view); // 保留弱控件身份，不保存名称，换人时不走此分支。
             }
         } catch (Exception | LinkageError error) { // 未初始化的消息项不能参与局部复用。
