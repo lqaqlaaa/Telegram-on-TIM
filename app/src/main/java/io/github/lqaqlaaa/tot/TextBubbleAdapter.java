@@ -253,7 +253,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             String reason = old == null ? "没有底图" : tint != null && !fixedTint ? "保留宿主着色" : "透明、动态或未识别背景 " + old.getClass().getSimpleName(); // 仅报告 UI 类型，不输出行信息。
             if (!skipped[key]) TotEntry.log((outgoing ? "发送" : "接收") + (night ? "深色" : "浅色") + "正文跳过换色：" + reason); // 跳过原因与主题来源分开呈现。
             skipped[key] = true; // 不逐条记录消息。
-            TextBinding observed = new TextBinding(content, target, text, BubblePosition.SINGLE, null, null); // 不改原生皮肤，仍按该组件身份跟踪当前文字视图；组位由聊天行独立查询。
+            TextBinding observed = new TextBinding(content, row, target, text, BubblePosition.SINGLE, null, null); // 不改原生皮肤，仍按该组件身份跟踪当前文字视图；组位由聊天行独立查询。
             ChatRows.text(row, observed); // 与成功换色的文字共用重绑和撤销路径，不遗漏无底图的表情行。
             return; // 保留原生字体、内距及背景。
         }
@@ -287,7 +287,7 @@ final class TextBubbleAdapter extends XC_MethodHook { // 全进程复用方法�
             ink = HostPalette.recolor(text, fill); // 按实际已经安装的底色调整前景，不再等整行附加回调。
             Runnable restoreInk = ink; // 捕获本次成功的前景恢复动作。
             Runnable undo = pending; // 只向重绑回调交付本次实际成功的恢复动作。
-            installed = new TextBinding(content, surfaceView, text, position, box, () -> { // 登记成功后恢复责任移交给当前绑定。
+            installed = new TextBinding(content, row, surfaceView, text, position, box, () -> { // 登记成功后恢复责任移交给当前绑定。
                 try { // 即使某个文字属性无法恢复，也继续交还背景和内距。
                     restoreInk.run(); // 优先交还原始颜色状态表。
                     if (undo != null) undo.run(); // 独立恢复字号、行高和行距。

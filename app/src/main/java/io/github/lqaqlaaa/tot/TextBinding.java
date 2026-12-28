@@ -13,6 +13,7 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
     private static final ReferenceQueue<Object> EXPIRED = new ReferenceQueue<>(); // 仅接收正式登记的弱组件键。
     private static final HashMap<ContentKey, WeakReference<TextBinding>> ACTIVE = new HashMap<>(); // 按组件而非消息行索引正在显示的布局。
     private static int measured; // 同一分组位置只输出一次真实控件几何。
+    private final WeakReference<Object> message; // 只认交付这份正文的消息实例，不为等待整行而保活消息。
     final View target; // 当前承载底图的正文或中间容器。
     final View text; // 实际提供排版的文字视图。
     final BubblePosition position; // 记录与当前轮廓一致的分组边缘。
@@ -21,8 +22,9 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
     private Watch watch; // 只为已接管的普通文字保留本轮可撤销的复查。
     private final Runnable restore; // 只观察原生文字时没有气泡与字号需要撤销。
 
-    TextBinding(Object content, View target, View text, BubblePosition position, BubbleLayout box, Runnable restore) { // 主动排版或保留宿主样式都要关联本轮行对象，避免时间与头像丢失。
+    TextBinding(Object content, Object item, View target, View text, BubblePosition position, BubbleLayout box, Runnable restore) { // 主动排版或保留宿主样式都要关联本轮行对象，避免时间与头像丢失。
         if ((box == null) != (restore == null)) throw new IllegalArgumentException(); // 改过气泡必须提供恢复操作，只观察时不能改回旧样式。
+        message = new WeakReference<>(item); // 在正文完成时记录身份，早于整行创建也能安全认领。
         this.target = target; // 保存已校验的正文或其直接容器，不持有消息对象。
         this.text = text; // 区分正文与中间容器。
         this.position = position; // 诊断按当前消息组位置去重。
@@ -42,6 +44,23 @@ final class TextBinding implements View.OnLayoutChangeListener { // 仅在主线
             }
             throw failure; // 布局与字体尚未交接，由创建方负责撤回。
         }
+    }
+
+    private boolean matches(View row, Object item) { // 从正文自己的组件键出发，整行组件不是登记正文的对象。
+        Object owner = key.get(); // 只在本次核对期间持有组件，避免弱键两次读取不一致。
+        return owner != null && item != null && message.get() == item && ChatRows.contains(row, target) && ChatRows.contains(target, text); // 消息、气泡、正文缺一不可。
+    }
+
+    static TextBinding forItem(View row, Object item, TextBinding offered) { // 先认直接交付；整行回调没有正文时才找回原有的登记。
+        if (offered != null && offered.matches(row, item) && find(offered.key.get()) == offered) return offered; // 不以外层 AIOTextContentComponent 冒充登记用的 TextMsgContent。
+        TextBinding result = null; // 脱挂期间重新装配只能接受本行唯一的有效正文。
+        for (WeakReference<TextBinding> ref : ACTIVE.values()) { // 仅检查弱登记，遍历期间不调用会清理索引的 find。
+            TextBinding candidate = ref.get(); // 已经回收的组件和快照不参与恢复。
+            if (candidate == null || !candidate.matches(row, item)) continue; // 同组件换人或正文转移到其他行时不能借用。
+            if (result != null) return null; // 新旧正文尚在交替时不猜测，等待宿主完成替换。
+            result = candidate; // 只在同步调用内保留候选。
+        }
+        return result; // 找不到真实正文就继续原有挂窗补查，不造占位时间。
     }
 
     static TextBinding find(Object content) { // 仅读取还存活的布局快照。

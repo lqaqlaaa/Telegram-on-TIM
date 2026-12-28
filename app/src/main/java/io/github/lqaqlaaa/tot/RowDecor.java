@@ -11,6 +11,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     private final View root; // 对应当前整行，而非整个消息列表。
     private final View target; // 背景、媒体轮廓和时间标记的实际归属控件。
     private final TextBinding text; // 仅普通文字携带排版快照，便于区分迟到的解绑。
+    private final boolean geometry; // 将只有槽位的临时头像轨道与真正承载时间的内容区分开。
     private final int original; // 昵称和时间提出宽度要求前的原生最小宽度。
     private int first = -1, second = -1; // 各记录一次两种异步装饰写过的宽度，顺序不固定。
     private Runnable skin, header, stamp, avatar, size; // 逐个接收本次绑定的恢复动作，不保存消息项。
@@ -19,9 +20,10 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     private int attempts; // 每轮独立计算实际补查次数，不因重复布局重新计数。
     private boolean closed; // 防止行重绑和文字重绑重复撤销同一装饰。
 
-    private RowDecor(View root, View target, TextBinding text) { // 只接收本次已核对归属的控件。
+    private RowDecor(View root, View target, TextBinding text, boolean geometry) { // 只接收本次已核对归属的控件。
         this.root = root; // 保留与挂接监听相同的清理锚点。
         this.target = target; // 用原控件核验宽度写入的所有权。
+        this.geometry = geometry; // 临时外槽就绪不等于图片或文字主体已经回到行内。
         this.text = text; // 使用绑定对象身份，不比较消息或昵称内容。
         original = target.getMinimumWidth(); // 早于昵称预绘制和时钟投递取得宽度快照。
     }
@@ -34,6 +36,12 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     static boolean owns(View row, View target) { // 同一行补查只有发现新主体才替换现有的几何绑定。
         RowDecor active = current(row); // 取该行最近一次完整绑定。
         return active != null && !active.closed && active.root == row && active.target == target; // 双向身份一致才能复用旧轨道。
+    }
+
+    static boolean ready(View root) { // 返回的是实际主体归属，不以时间开关或头像是否可见判定。
+        RowDecor active = current(root); // 每次从本轮行索引取值，避免使用已撤销的旧装饰。
+        if (active == null || active.closed || active.geometry || active.root != root || !ChatRows.contains(root, active.target)) return false; // 只有占位或外框已移出时不算就绪。
+        return active.text == null || ChatRows.contains(active.target, active.text.text); // 同一个文字容器也可能更换内部正文，不能继续沿用旧时间。
     }
 
     static TextBinding previous(View root) { // 为同一行的局部刷新提供已登记的文字控件。
@@ -61,7 +69,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     static void bind(View root, View target, TextBinding text, boolean groupHead, View fresh, BubblePosition position, boolean outgoing, long time, boolean file, boolean geometry) { // 仅在宿主整行布局或独立重绘成功后接入。
         clear(root); // 同行更换内容时先回收原装饰。
         clear(target); // 控件被移到其他行时也不能重复挂接。
-        RowDecor decor = new RowDecor(root, target, text); // 状态只随这一行存在。
+        RowDecor decor = new RowDecor(root, target, text, geometry); // 状态只随这一行存在。
         try { // 任一阶段抛错时统一撤回已安装的部分。
             WeakReference<RowDecor> ref = new WeakReference<>(decor); // 两个弱索引共享同一对象身份。
             ACTIVE.put(root, ref); // 供下一次行级刷新清理。
@@ -141,7 +149,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
 
     @Override // 即使一行在同一控件内更换层次，也要检查目标是否仍属该行。
     public void onLayoutChange(View view, int l, int t, int r, int b, int ol, int ot, int or, int ob) { // 不触碰聊天内容或其他列表项。
-        if (!closed && !ChatRows.contains(root, target)) close(); // 目标已从该行移走时丢弃旧监听和覆盖层。
+        if (!closed && (!ChatRows.contains(root, target) || (text != null && !ChatRows.contains(target, text.text)))) close(); // 目标或正文脱离后撤销旧装饰，等待新主体。
     }
 
     private static void undo(Runnable action) { // 某个宿主控件拒绝恢复时其余动作仍须执行。
