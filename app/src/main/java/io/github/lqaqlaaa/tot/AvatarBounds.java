@@ -35,6 +35,20 @@ final class AvatarBounds { // 所有坐标都相对列表，区间包含上边�
         return Math.max(low, Math.min(target, high)); // 不要求完整落入视口，边缘露出的部分交给原生父级裁剪。
     }
 
+    static boolean pastEdge(int groupTop, int groupBottom, int visibleTop, int visibleBottom) { // 只把有效气泡刚离开视口的情况与测量失败分开。
+        return groupTop < groupBottom && visibleTop < visibleBottom && (groupBottom <= visibleTop || groupTop >= visibleBottom); // 两端相切后不应在仍露出的行留白里重现原头像。
+    }
+
+    static long withinRow(int wanted, int height, int rowTop, int rowBottom, int visibleTop, int visibleBottom) { // 目标横跨空隙时寻找同组单行可完整承接的最近落点。
+        if (height <= 0 || rowTop >= rowBottom || visibleTop >= visibleBottom) return HIDDEN; // 无效几何不能制造热区。
+        long first = Math.max((long) rowTop, visibleTop); // 边缘之外不能借用额外操作面积。
+        long last = Math.min((long) rowBottom, visibleBottom) - height; // 先扩大范围再扣除整张头像高度，避免下溢。
+        return first > last ? HIDDEN : Math.max(first, Math.min(last, wanted)); // 仅返回可完全落在本行可见范围内的位置。
+    }
+
+    static boolean prefer(long gap, long best, boolean candidateActive, boolean currentActive) { // 相同误差优先延续当前手势，其余平局选更靠组尾的候选。
+        return gap < best || (gap == best && (candidateActive || !currentActive)); // 更准确的原生交接优先，不能让旧来源长期锁住组尾。
+    }
     static boolean joins(BubblePosition upper, BubblePosition lower, int upperBottom, int lowerTop) { // 只拼接屏幕上相邻且两端确认的接收行。
         return upper != null && lower != null && upper.joinBottom() && lower.joinTop() && upperBottom <= lowerTop; // 未知行或换位重叠仅切断此处，不中止整个列表。
     }

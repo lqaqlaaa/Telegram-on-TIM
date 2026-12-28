@@ -1,6 +1,6 @@
 package io.github.lqaqlaaa.tot; // 仅在接收行内复用 TIM 的昵称和头像，不保存消息数据。
 
-import android.graphics.Canvas; // 在本行气泡内直接绘制原生昵称，不制作图片副本。
+import android.graphics.Canvas; // 直接绘制本行原生昵称横排，保留实时铭牌、等级与字体。
 import android.graphics.drawable.ShapeDrawable; // 复用系统覆盖图形和画笔，不给宿主插入额外子控件。
 import android.os.Looper; // 只在主线程安装和撤销布局监听。
 import android.text.Editable; // 仅履行监听接口的完成回调签名，不访问传入的文本缓冲区。
@@ -29,7 +29,12 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
     private final int gap; // 标题与正文间的独立净空。
     private final int[] point = new int[2]; // 只用于检查媒体相对外壳的位置，避免反复分配坐标数组。
     private ViewTreeObserver observer; // 挂窗期间才能复核隐藏槽内迟到的控件。
-    private TextView watched, unconfirmed; // 区分当前观察对象和没有本次填充证据的复用对象，不保存内容。
+    private TextView watched, confirmed; // 只凭本轮已确认的控件身份接管，不把非空当作当前消息的证明。
+    private boolean firstInsertion; // 初次空槽只允许第一份新建的原生标签按插入事件确认。
+    private LinearLayout strip; // 只在本轮留位期间借用主标签所在的完整横排，不移动任何子控件。
+    private LinearLayout revealed; // 只登记本轮为迟到交互身份临时显示的原排，解绑时按对象和写值撤销。
+    private final View owner; // 锁定挂接时行装饰登记的根，复用交接由原清理句柄先行关闭。
+    private int recoveries; // 以本次绑定而非帧为单位限次，成功、离窗和撤销留位均不重置。
     private int nativeVisibility = -1; // 非负表示本轮已接管昵称槽，零也是有效原值。
     private int originalTop, appliedTop = -1, titleTop; // 原始内距、本轮写值和标题起点，重排不重复累加。
     private int originalWidth, appliedWidth = -1; // 只有短正文需要增宽时才接管目标的最小宽度。
@@ -151,7 +156,10 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         View body = direct(row, BUBBLE_SLOT); // 使用真正的气泡分支，不要求内部文字或媒体与昵称直接同级。
         if (body == null || !ChatRows.contains(body, target) || direct(row, NICK_SLOT) != frame) return null; // 主体与昵称槽归属未确认时不标记成功，交由延迟核验。
         if (media && body == target) return null; // 媒体没有独立外壳时不得挤压原图来换取标题空间。
-        SenderHeader binding = new SenderHeader(row, frame, body, target, night, media); // 组首独占一个覆盖图形和恢复句柄。
+        View owner = row; // 模板外允许有实际消息行包装层，不把内嵌引用当作整行。
+        while (owner != null && !RowDecor.owns(owner, target)) owner = owner.getParent() instanceof View parent ? parent : null; // 只沿当前父链寻找已登记的主体。
+        if (owner == null) return null; // 没有有效的当前行绑定时交回主线补挂。
+        SenderHeader binding = new SenderHeader(owner, row, frame, body, target, night, media); // 只在本次整行装饰的生命周期内接管。
         WeakReference<SenderHeader> handle = new WeakReference<>(binding); // 由原生视图持有监听，行级清理只需弱句柄。
         try { // 安装中途失败时一并清理已安装的监听。
             target.addOnAttachStateChangeListener(binding); // 未上屏的行等真正入窗后再检查。
@@ -161,8 +169,9 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
             if (media) body.addOnLayoutChangeListener(binding); // 媒体内层不变时外壳也可能重排。
             TextView initial = label(frame); // 在等待首帧前就监听标签，避免错过异步重填。
             if (initial == null && frame.findViewById(MAIN_NICK) != null) throw new IllegalStateException(); // 身份歧义不能当作未创建。
-            if (initial != null && initial != fresh && initial.length() != 0) binding.unconfirmed = initial; // 即使可见也不主动绘制上一行可能遗留的值。
-            binding.watch(initial); // 已存在的空标签也监听本轮改写。
+            binding.firstInsertion = initial == null && fresh == null; // 只把本轮第一次从空槽加入的标签当作新建候选。
+            binding.watch(initial); // 先绑定真实监听对象，再让主线复核同步填充依据。
+            if (initial != null && initial == fresh) binding.confirmFill(); // 同步证据也须通过当前持有者和消息项核对，不能仅凭非空直接确认。
             binding.observe(); // 已挂窗的局部重绑也要等待本轮布局。
         } catch (RuntimeException | LinkageError failure) { // 不能留下未交付撤销句柄的监听。
             binding.restore(); // 令已登记的旧回调失效。
@@ -174,7 +183,8 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         };
     }
 
-    private SenderHeader(ViewGroup row, FrameLayout frame, View body, View target, boolean night, boolean media) { // 构造时不改宿主布局。
+    private SenderHeader(View owner, ViewGroup row, FrameLayout frame, View body, View target, boolean night, boolean media) { // 构造时不改宿主布局。
+        this.owner = owner; // 保存此轮已登记的行根，不读取或保留消息对象。
         this.row = row; // 锁定两个分支的共同父级。
         this.frame = frame; // 外槽稳定存在，可等待主昵称异步插入。
         this.body = body; // 锁定气泡外壳，作为媒体留位和归属检查的锚点。
@@ -198,22 +208,22 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
     public void beforeTextChanged(CharSequence ignored, int start, int count, int after) { // 不读取旧字符或变化范围。
     }
 
-    private void confirmFill(boolean rewritten) { // 只响应当前主昵称重写或新控件加入，不按绘制帧回查持有者。
+    private void confirmFill() { // 只在同步填充、空槽首次插入或专用主昵称真实改写时申请确认。
         try { // 异步确认是可选能力，不向原生文字回调传播异常。
             TextView name = watched; // 本次检查和回传必须使用同一个原生对象。
-            if (closed || name == null || !sameRow() || label(frame) != name || name.length() == 0) return; // 拒绝解绑、换行、歧义标签和仅清空事件。
-            if (name == unconfirmed && !rewritten) return; // 原有非空标签重新挂回不等于本轮填充，不能用它解除复用保护。
-            if (name == unconfirmed) unconfirmed = null; // 仅在本行收到该标签非空改写时解除旧值保护。
-            ChatRows.confirmName(target, name); // 只回传本次控件身份，使同一消息局部重绑可沿用确认，不传姓名或正文。
-        } catch (RuntimeException | LinkageError ignored) { // 确认接口不可用时保留本次绘制和原有的防串行检查。
-            report(128, "组首昵称的异步确认未能交回，局部重绑时仍需重新核验。"); // 固定诊断不输出控件、异常或业务信息。
+            confirmed = null; // 先撤销旧证据，空写、异行写和验证失败均不能沿用此前确认。
+            if (closed || name == null || !sameRow() || label(frame) != name || name.length() == 0) return; // 只接受当前行专用主昵称的非空填充。
+            if (!ChatRows.confirmName(target, name)) return; // 主线未确认真实消息归属时不发布任何本地依据。
+            if (sameRow() && watched == name && label(frame) == name && name.length() > 0) confirmed = name; // 防止主线查询期间发生重入、换控件或清空。
+        } catch (RuntimeException | LinkageError ignored) { // 确认失败时保持未确认，不画旧名字。
+            report(128, "组首原生昵称未能核实所属消息，保留原槽并等待真实填充。"); // 仅输出固定原因，不记录内容。
         }
     }
 
     @Override // 只使用本轮真实改写信号处理非空旧标签异步替换。
     public void onTextChanged(CharSequence ignored, int start, int before, int count) { // 参数不进入字段、诊断或队列。
         if (closed || watched == null || Looper.myLooper() != Looper.getMainLooper()) return; // 不接受解绑后或后台线程的通知。
-        confirmFill(true); // 趁当前重写事件仍属于本行就回传，避免预绘制之前发生局部重绑而丢失证据。
+        confirmFill(); // 先确认本轮真实改写，防止预绘制前局部换肤丢失信号。
         dirty = true; // 同宽更新也要让旧绘制失效。
         target.postInvalidateOnAnimation(); // 外槽隐藏时主动唤醒实际气泡的预绘制核验。
     }
@@ -250,11 +260,73 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
     }
 
     private boolean sameRow() { // 每次接管和绘制都核对两个同级槽及目标父链。
-        return frame.getParent() == row && body.getParent() == row && direct(row, NICK_SLOT) == frame && direct(row, BUBBLE_SLOT) == body && ChatRows.contains(body, target); // 不向其他行借用标签。
+        return !closed && RowDecor.owns(owner, target) && ChatRows.contains(owner, row) && frame.getParent() == row && body.getParent() == row && direct(row, NICK_SLOT) == frame && direct(row, BUBBLE_SLOT) == body && ChatRows.contains(body, target); // 绑定被清理、换主体、换父级或重复槽均不得复活。
     }
 
-    private boolean usable(TextView name) { // 只接管最外槽，尊重 TIM 对子控件的显隐设置。
-        return name != null && name != unconfirmed && name.length() > 0 && name.getVisibility() == View.VISIBLE && name.getAlpha() > 0f && name.getParent() instanceof LinearLayout line && line.getParent() == frame && line.getVisibility() == View.VISIBLE && line.getAlpha() > 0f && frame.getAlpha() > 0f; // 空值、透明态及断链都不能参与绘制。
+    private boolean usable(TextView name) { // 当前主标签只是身份锚点，实际交付的是它所在的整排。
+        return name != null && name == confirmed && name.length() > 0 && name.getVisibility() == View.VISIBLE && name.getAlpha() > 0f && name.getParent() instanceof LinearLayout line && line.getParent() == frame && line.getVisibility() == View.VISIBLE && frame.getVisibility() != View.INVISIBLE; // 允许已确认但外槽为 GONE 的组首，不唤醒宿主主动隐身的名称。
+    }
+
+    private boolean liveTitle() { // 仅在实际接管、更新或回退前查询消息身份，不在稳定滚动和绘制中反复反射。
+        return ChatRows.live(owner, target) && sameRow() && label(frame) == watched && usable(watched); // 主线核对持有者和同一消息后，再拒绝查询期间的换绑或清空。
+    }
+
+    private static boolean actionable(View view) { // 仅依据公开的交互状态判断原生热区，不读取任何监听器内容。
+        if (view.isClickable() || view.isLongClickable() || view.isContextClickable() || view.hasOnClickListeners()) return true; // 点击、长按或上下文操作均须留在原控件。
+        return android.os.Build.VERSION.SDK_INT >= 29 && view.getTouchDelegate() != null; // API 26 至 28 不调用此查询，仍保留前述公开交互检查。
+    }
+
+    private static boolean passive(View view) { // 覆盖图形不承接手势，交互控件必须连同整个标题留在真实热区。
+        if (actionable(view)) return false; // 不吞掉原生响应或触摸委派。
+        if (view.isFocusable() || view.hasFocus() || view.isPressed() || view.hasTransientState() || view.getAnimation() != null) return false; // 保留键盘焦点、按压和动画中的原生布局。
+        return android.os.Build.VERSION.SDK_INT < 29 || !view.isAccessibilityFocused(); // 平台支持查询时不搬动正由辅助服务操作的节点。
+    }
+
+    private static boolean passiveTree(View view, int depth) { // 仅检查已确认横排内的交互属性，不取出标签、图片或说明文字。
+        if (view.getVisibility() != View.VISIBLE) return true; // 隐藏的延迟占位暂不提供交互，下一帧重新核对。
+        if (depth > 6 || !passive(view)) return false; // 未知深层包装和可操作子项均保留原槽。
+        if (view instanceof ViewGroup group) { // 等级和荣誉等延迟块可在原生容器内再填入子项。
+            for (int i = 0; i < group.getChildCount(); i++) { // 同排前缀和后缀采取相同的保护。
+                if (!passiveTree(group.getChildAt(i), depth + 1)) return false; // 任意一处需要原生交互就整体退出。
+            }
+        }
+        return true; // 未发现不能随整排绘制的热区。
+    }
+
+    private boolean plainSlot(LinearLayout line) { // 内绘与临时交还都不能替额外内容或未知父层主动决定显隐。
+        if (line == null || watched == null || line.getParent() != frame || frame.getChildCount() != 1 || frame.getChildAt(0) != line || watched.getParent() != line) return false; // 只认唯一原生横排。
+        if (line.getOrientation() != LinearLayout.HORIZONTAL || line.getAlpha() != 1f || frame.getAlpha() != 1f || !line.getMatrix().isIdentity() || !frame.getMatrix().isIdentity()) return false; // 变换或透明过渡不接管。
+        return frame.getForeground() == null && frame.getBackground() == null && line.getScrollX() == 0 && line.getScrollY() == 0; // 外槽独立承担显示或横排滚动时留给 TIM。
+    }
+
+    private boolean transferable(LinearLayout line) { // 非交互横排才允许使用覆盖图形。
+        return plainSlot(line) && passive(frame) && passiveTree(line, 0); // 稳定期也能发现迟到的原生热区。
+    }
+
+    private boolean identityAction(LinearLayout line) { // 仅核对 TIM 4050 已识别的等级与荣誉块，不按任意按钮或文字猜测身份。
+        if (!plainSlot(line)) return false; // 同槽出现额外内容时禁止主动显示。
+        for (int i = 0; i < line.getChildCount(); i++) { // 只检查本轮主昵称的同排兄弟及已知延迟包装。
+            View block = line.getChildAt(i); // 取当前原生块，不缓存身份内容。
+            if (block == watched || block.getVisibility() != View.VISIBLE || block.getAlpha() <= 0f) continue; // 主昵称自身的交互或隐藏标记不构成回退依据。
+            View badge = block instanceof FrameLayout box && box.getChildCount() == 1 ? box.getChildAt(0) : block; // LazyNickBlock 通过单子项原生外框迟填。
+            if (badge.getVisibility() != View.VISIBLE || badge.getAlpha() <= 0f) continue; // 未显示的真实身份块不能用来唤醒整槽。
+            String type = badge.getClass().getName(); // 仅使用本地 APK 已核实的控件类型，不访问等级或头衔的值。
+            if (!"com.tencent.qqnt.aio.nick.memberlevel.TroopMemberLevelView2".equals(type) && !"com.tencent.qqnt.aio.mutualmark.TroopHonorView".equals(type)) continue; // 未知项绝不单独触发显示。
+            if (actionable(badge) || actionable(block)) return true; // 必须由真实身份控件或其专用包装提供交互证据。
+        }
+        return false; // 其他变化按原生可见性处理。
+    }
+
+    private boolean handBack(LinearLayout line) { // 原为 GONE 的组首已经内绘后才出现可操作身份时，不能只撤销图形让整排消失。
+        if (nativeVisibility < 0) return true; // 从未接管的外槽保持宿主原状，避免在稳定帧反复查询消息。
+        boolean candidate = nativeVisibility == View.GONE && frame.getVisibility() == View.GONE && appliedTop >= 0 && strip == line && identityAction(line); // 仅已完成本轮留位且迟到身份命中的同排可申请临时显示。
+        release(); // 先撤回覆盖层及模块内距，原先可见的槽按原值正常恢复。
+        if (candidate && liveTitle() && frame.getVisibility() == View.GONE && identityAction(line)) { // 归还布局可能重入，写入前重新核实同消息、同排和当前显隐。
+            revealed = line; // 先登记唯一写入来源，若回调失败仍能撤销。
+            frame.setVisibility(View.VISIBLE); // 只让已确认的原生身份与昵称在原槽交互，不复制热区或字符。
+            report(1024, "已确认同一条组首消息的迟到交互身份，暂时恢复原生昵称槽。"); // 不输出具体身份或控件对象。
+        }
+        return false; // 等原生按最新外槽和内距重新布局。
     }
 
     private void pad(int top) { // 只写顶边，其他三边取当前值，兼容时间层调整底距。
@@ -262,15 +334,35 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         else host.setPadding(host.getPaddingLeft(), top, host.getPaddingRight(), host.getPaddingBottom()); // 保留物理方向语义。
     }
 
-    private boolean measureTitle(int available) { // 外槽收起后独立测量原生标签，解决横排权重项量成零宽的问题。
-        if (available <= 0 || available > 0x00FFFFFF || frame.getVisibility() != View.GONE) return false; // 不能改动仍在原位显示的标签或构造溢出规格。
-        TextView name = watched; // 只用控件测量，不提取姓名。
-        name.forceLayout(); // 同宽重填也要让原生控件重新排版。
-        name.measure(View.MeasureSpec.makeMeasureSpec(available, View.MeasureSpec.AT_MOST), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)); // 限制可见宽度，字号和省略策略仍由 TIM 决定。
-        int width = name.getMeasuredWidth(), height = name.getMeasuredHeight(); // 读取本轮原生像素框。
-        if (width <= 0 || width > available || height <= 0 || height > 0x00FFFFFF) return false; // 不绘制零宽、越界或无效行高的标签。
-        name.layout(0, 0, width, height); // 只在隐藏槽内完成自身布局，不改变参数、父级和文字。
-        return name.getLayout() != null && name.getLineCount() == 1 && name.getWidth() == width && name.getHeight() == height; // 不画无排版或跨多行的半个标题。
+    private static boolean intact(ViewGroup parent, int depth) { // 验证整排实际布局，不能只凭主昵称宽度推断铭牌也放得下。
+        if (depth > 6 || parent.getScrollX() != 0 || parent.getScrollY() != 0) return false; // 未知深度或局部滚动不猜测可用边界。
+        for (int i = 0; i < parent.getChildCount(); i++) { // 包括 LazyNickBlock 后续装入的等级、头衔和图片容器。
+            View child = parent.getChildAt(i); // 直接检查仍挂在这一层的真实控件。
+            if (child.getVisibility() != View.VISIBLE) continue; // 原生未启用的标记不占用可见内容。
+            if (child.getParent() != parent || !child.getMatrix().isIdentity() || child.getLeft() < 0 || child.getTop() < 0 || child.getRight() > parent.getWidth() || child.getBottom() > parent.getHeight()) return false; // 变换、断链和越界均不能裁掉后继续画。
+            if (child.getWidth() <= 0 || child.getHeight() <= 0) { // 延迟槽可以尚未装入任何视图，但不能压扁已存在的身份块。
+                if (child instanceof FrameLayout blank && blank.getChildCount() == 0 && blank.getBackground() == null && blank.getForeground() == null) continue; // 只放行无画面的空占位。
+                return false; // 已填充的零尺寸叶子不能视作绘制成功。
+            }
+            if (((child.getMeasuredWidthAndState() | child.getMeasuredHeightAndState()) & View.MEASURED_STATE_TOO_SMALL) != 0) return false; // 不吞下原生明确报告放不下的标记。
+            if (child instanceof TextView text && (text.getLayout() == null || text.getLineCount() != 1 || text.getLayout().getEllipsisCount(0) != 0)) return false; // 不读取文字，只拒绝换行或省略的标签。
+            if (child instanceof ViewGroup nested && !intact(nested, depth + 1)) return false; // 内部铭牌也必须完全位于自己的框内。
+        }
+        return true; // 所有可见块均有完整的实测位置。
+    }
+
+    private boolean measureTitle(int available) { // 隐藏期间只让原生横排分配权重、间距和次序，不拆分身份控件。
+        if (available <= 0 || available > 0x00FFFFFF || frame.getVisibility() != View.GONE || !transferable(strip)) return false; // 仅测量本轮已接管的同一排。
+        int heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED); // 让原生标记和字号共同决定高度。
+        strip.forceLayout(); // 同尺寸晚填也重新核对横排权重。
+        strip.measure(View.MeasureSpec.makeMeasureSpec(available, View.MeasureSpec.AT_MOST), heightSpec); // 用气泡实宽上限先求紧凑自然宽度。
+        int width = strip.getMeasuredWidth(); // 这里包括主昵称两侧的全部原生控件和间隔。
+        if (width <= 0 || width > available) return false; // 不允许横排溢出气泡。
+        strip.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), heightSpec); // 按真实宽度把非权重铭牌以外的余量交还主昵称。
+        int height = strip.getMeasuredHeight(); // 取权重分配后的最终行高。
+        if (height <= 0 || height > 0x00FFFFFF || strip.getMeasuredWidth() != width) return false; // 异常规格按整排失败处理。
+        strip.layout(0, 0, width, height); // 不改任何子项的参数、内容、可见性或父级。
+        return sameRow() && label(frame) == watched && usable(watched) && strip.getWidth() == width && strip.getHeight() == height && intact(strip, 0); // 布局回调后重新确认本行主标签和所有身份块。
     }
 
     private int safeWidth() { // 只把本行确实空出的水平空间用于标题，不改变媒体尺寸。
@@ -288,8 +380,8 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         return Math.max(current, limit); // 原先已经更宽的正文不因标题被迫缩窄。
     }
 
-    private boolean widen() { // 仅在标签已经通过单行测量后申请它实际需要的最小宽度。
-        int needed = left + watched.getWidth() + right; // 使用原生文字框和两侧安全间距，不读取字符。
+    private boolean widen() { // 仅以原生整排所需宽度申请气泡下限。
+        int needed = left + strip.getWidth() + right; // 为昵称前后的实时标记同时留位。
         int current = host.getMinimumWidth(); // 时间层可能先于本次异步填充接管宽度下限。
         if (media || needed <= host.getWidth() || needed <= current) return false; // 已满足或已有同等请求时不重复改变布局。
         if (appliedWidth >= 0 && current != appliedWidth) return false; // 其他层后来接管了下限，不能用本轮旧基线覆盖它。
@@ -300,25 +392,26 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         return true; // 只有真正发起布局请求才推迟绘制。
     }
 
-    private boolean reserve() { // 只在本轮第一次取得可信且非空的原生标签后申请空间。
-        nativeVisibility = frame.getVisibility(); // 先登记原始状态，异常也能回退。
-        frame.setVisibility(View.GONE); // 同步撤掉气泡外的昵称及其原有占位，防止显示两次。
+    private boolean reserve() { // 只接管已核实的整排；外槽与正文留位在同一轮生效。
+        strip = (LinearLayout) watched.getParent(); // 记录同一行的原生横排，后续绘制不得换用其他对象。
+        nativeVisibility = frame.getVisibility(); // 重试时以宿主最新可见性为基准。
+        if (nativeVisibility != View.GONE) frame.setVisibility(View.GONE); // 本来已收起的槽不重复写，不能单独隐藏其中的铭牌。
         originalTop = host.getPaddingTop(); // 保存未加标题的基准上内距。
         contentHeight = StampFit.bodyHeight(host.getHeight(), originalTop, host.getPaddingBottom()); // 无标准行框时必须保留原内容高度。
-        if (originalTop < 0 || contentHeight <= 0) return stop(); // 原有布局无法容纳内容时不覆盖它。
+        if (originalTop < 0 || contentHeight <= 0) return recover(); // 原有布局无法容纳内容时不覆盖它。
         left = media ? 4 * gap : Math.max(6 * gap, host.getPaddingLeft()); // 接收侧尽量与正文起点对齐并避开圆角。
         right = media ? 4 * gap : Math.max(3 * gap, host.getPaddingRight()); // 窄媒体和引用也给右上角留位。
         titleTop = media ? originalTop + 3 * gap : Math.max(originalTop, 5 * gap); // 正文保留上方透明间距，媒体留出顶角净空。
         int safe = safeWidth(); // 将昵称最大测量宽度限定在当前行可用范围内。
         int limit = Math.min(safe, Math.max(target.getWidth(), Math.min(row.getWidth() / 2, 100 * gap))); // 短句先保留紧凑布局，不能超过安全上限。
         if (!measureTitle(limit - left - right)) { // 紧凑宽度下的换行不再立即放弃整个标题。
-            if (limit >= safe || !measureTitle(safe - left - right)) return stop(); // 仅以行内最大安全宽度再测一次，仍非单行则恢复原生，不裁字或改写文本。
+            if (limit >= safe || !measureTitle(safe - left - right)) return recover(); // 仅以行内最大安全宽度再测一次，仍非单行则恢复原生，不裁字或改写文本。
         }
         widen(); // 初次可与上内距一起申请，下一帧只按实际宽度绘制。
-        int top = titleTop + watched.getHeight() + (media ? 3 * gap : gap); // 昵称底边与正文或媒体保留净距。
+        int top = titleTop + strip.getHeight() + (media ? 3 * gap : gap); // 按整排行高保护比昵称更高的徽标和正文净空。
         int extra = top - originalTop; // 每轮只增加一次标题带。
         originalHeight = host.getMinimumHeight(); // 最小行框可能高于单行字体自然高度。
-        if (extra <= 0 || (long) extra + host.getHeight() > 0x00FFFFFF || (long) extra + originalHeight > 0x00FFFFFF) return stop(); // 拒绝高度溢出与异常测量。
+        if (extra <= 0 || (long) extra + host.getHeight() > 0x00FFFFFF || (long) extra + originalHeight > 0x00FFFFFF) return recover(); // 拒绝高度溢出与异常测量。
         if (originalHeight > 0) { // 保护原最小行框，不挤压单行正文。
             appliedHeight = originalHeight + extra; // 登记本次增加的高度下限。
             host.setMinimumHeight(appliedHeight); // 不设固定高度，保留多行自然增长能力。
@@ -367,39 +460,55 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
             if (broken || !sameRow()) return stop(); // 绘制异常或换行立即退出。
             TextView name = label(frame); // 从本行专用横排重新核对唯一主昵称。
             if (name != watched) { // 异步替换标签不能沿用旧测量和监听。
-                boolean changed = nativeVisibility >= 0; // 只有已接管外槽时才等一次还原布局。
+                boolean changed = nativeVisibility >= 0 || revealed != null; // 内绘或临时显示原槽都需先撤销，不能跨主标签沿用。
                 release(); // 更换观察对象前先归还原行空间。
-                watch(name); // 本轮新建标签可以测量，空标签等真实填充。
-                if (name != null) confirmFill(false); // 新插入时可能已经填好，按控件切换只确认一次，稳定帧不调用主线接口。
+                confirmed = null; // 身份依据不能越过换控件或暂时移除事件。
+                watch(name); // 解绑旧监听；新控件通常必须等自己的改写事件。
+                if (firstInsertion && name != null) confirmFill(); // 仅本轮起初空槽中新出现的第一份完整主标签可按新建确认。
+                firstInsertion = false; // 后续重复移除或挂回不再作为真实填充。
                 if (changed) return false; // 避免在旧内距上再次留位。
             }
             if (!usable(name) || !target.isShown() || target.getWidth() <= 0 || target.getHeight() <= 0) { // 未确认、空标签及不可见目标都不作画。
-                if (nativeVisibility >= 0) { // 清空后仍可能再次填充，保留观察。
+                if (nativeVisibility >= 0 || revealed != null) { // 清空或离开可见区域时也要撤回临时显示。
                     release(); // 先撤销内距和图形，不留空头部。
                     return false; // 还原后再放行绘制。
                 }
                 report(2, "组首昵称未确认填充或布局未就绪，保留 TIM 原状并等待更新。"); // 不输出姓名、长度或行号。
                 return true; // 未写入布局时不阻塞窗口。
             }
-            if (nativeVisibility < 0) return reserve(); // 同行且确认填充的组首才申请空间。
-            if (frame.getVisibility() != View.GONE || host.getPaddingTop() != appliedTop) return stop(); // 宿主重新接管外槽或内距时不得叠画。
-            if (added && !dirty) return true; // 稳定滚动不重复测量、挂接或刷新图形。
-            if (!room()) return stop(); // 真实正文空间不够立即还原。
-            int width = target.getWidth() - left - right; // 采用重测后的宽度，不假定父级接受了下限。
-            if ((dirty || watched.getWidth() > width) && !measureTitle(width)) { // 已留位后异步昵称变长，先在当前实宽内试排。
-                if (media || widthRetried) return stop(); // 媒体不扩宽，父级已拒绝过一次时也不反复拦截绘制。
-                widthRetried = true; // 一轮留位至多补一次宽度申请，同宽改写不会重置额度。
-                int safe = safeWidth(); // 重读此刻真实的行宽和气泡位置，不能套用旋转或复用前的上限。
-                if (safe <= target.getWidth() || !measureTitle(safe - left - right) || !widen()) return stop(); // 仍放不下一行或无法安全扩宽时撤回，交还 TIM 原生排版。
-                dirty = true; // 已安装的图形也须按父布局最终接受的宽度再次验证。
-                return false; // 本帧不画越过旧边界的标题，下一次预绘制只核验实宽。
+            LinearLayout line = (LinearLayout) name.getParent(); // usable 已核实当前标签、横排及其所属外槽。
+            if (revealed != null) { // 临时交还期间不反复重装图形，也不再次覆盖宿主新写的显隐。
+                if (revealed == line && frame.getVisibility() == View.VISIBLE && identityAction(line)) return true; // 原生仍负责同排交互时只做轻量结构检查。
+                release(); // 交互消失、换排或宿主重新接管时归还本轮显示权。
+                return false; // 待下一次布局重新判断能否内绘。
             }
-            if (watched.getLayout() == null || titleTop + watched.getHeight() > appliedTop - gap) return stop(); // 字号变化仍须保留标题与正文净距。
+            if (!transferable(line)) { // 交互、额外槽内容或变换不适合用覆盖图形承接。
+                report(256, "组首原生头部存在交互或未知布局，停止内绘并核对原槽归属。"); // 不承诺未知身份已可见。
+                return handBack(line); // 未核实的隐藏槽不主动显示。
+            }
+            boolean reset = nativeVisibility >= 0 && (strip != line || frame.getVisibility() != View.GONE || host.getPaddingTop() != appliedTop); // 同排被替换或宿主晚写内距时不能走稳定快路。
+            if (added && !reset && !dirty && !line.isLayoutRequested() && !name.isLayoutRequested() && intact(line, 0)) { // 无实际留位变化时跳过持有者反射。
+                if (line.isDirty()) invalidateSelf(); // 同宽绘制更新仅刷新整排，不改布局。
+                return true; // 稳定滚动不重复测量或查询消息。
+            }
+            if (!liveTitle()) return stop(); // 只有在首次接管、晚填重排或有限恢复前才核实当前消息项。
+            if (nativeVisibility < 0) return reserve(); // 每次重新留位必须基于刚核实的当前消息。
+            if (reset || !room()) return recover(); // 同一绑定内原生回写或暂时空间不足才消耗有限恢复次数。
+            int width = target.getWidth() - left - right; // 按真实留白审核整排宽度。
+            if (!measureTitle(width)) { // 昵称不变而铭牌迟到也必须经过同一轮复排。
+                if (media || widthRetried) return recover(); // 媒体不增宽，普通行单次留位只补一次扩宽。
+                widthRetried = true; // 宿主拒绝请求时不能无限拦截绘制。
+                int safe = safeWidth(); // 重读当前行左右净空，不借用旋转前宽度。
+                if (safe <= target.getWidth() || !measureTitle(safe - left - right) || !widen()) return recover(); // 完整横排仍放不下就整体回退。
+                dirty = true; // 等父级确认新宽再复查。
+                return false; // 不在旧宽度裁掉后缀标记。
+            }
+            if (titleTop + strip.getHeight() > appliedTop - gap) return recover(); // 迟到的高标记需按新的整排行高重留空间。
             dirty = false; // 只放行经过本轮几何核验的标签。
             setBounds(origin, 0, origin + target.getWidth(), appliedTop); // 图形只拥有顶部留白，不覆盖正文。
             if (!added) { // 同一绑定只安装一个标题图形。
                 added = true; // 调用前登记，半途失败也能精确移除。
-                host.getOverlay().add(this); // 原生主昵称仍归本行外槽持有。
+                host.getOverlay().add(this); // 仅添加绘制层，身份控件仍由同一原生横排持有。
             } else invalidateSelf(); // 更新时只刷新本图形。
             return true; // 实际绘制结果由画布入口单独确认。
         } catch (RuntimeException | LinkageError ignored) { // 不输出异常详情或控件内容。
@@ -412,18 +521,21 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         if (closed || broken || dirty || !added) return; // 排队的旧绘制不能沿用上条标题。
         int checkpoint = canvas.save(); // 所有出口都要归还画布状态。
         try { // 作画时再次复核父链、标签和留位归属。
-            if (!sameRow() || label(frame) != watched || !usable(watched) || frame.getVisibility() != View.GONE || host.getPaddingTop() != appliedTop) return; // 已失效或又在外部显示时不画。
+            if (!sameRow() || label(frame) != watched || !usable(watched) || frame.getVisibility() != View.GONE || host.getPaddingTop() != appliedTop || !transferable(strip) || strip.isLayoutRequested() || !intact(strip, 0)) { // 临绘前再拒绝换行、交互变化和迟到重排。
+                dirty = true; // 不复用过时的标题画面。
+                target.postInvalidateOnAnimation(); // 让下一次预绘制决定重测还是恢复原槽。
+                return; // 不在遍历覆盖层时改动父子关系。
+            }
             canvas.translate(host.getScrollX(), host.getScrollY()); // 将可见区域换算成控件自身绘制坐标。
             if (!canvas.clipRect(getBounds())) return; // 图形在可见区域以外时不报告成功。
             if (media) { // 媒体只在外壳新增的标题带上铺接收底色。
                 float radius = Math.min(BubbleTheme.radiusPx(target.getResources().getDisplayMetrics().density), target.getWidth() / 2f); // 媒体标题上沿也使用配置圆角，但不能超过可见宽度的一半。
                 canvas.drawRoundRect(origin, originalTop, origin + target.getWidth(), appliedTop + radius, radius, radius, getPaint()); // 下角延伸到裁剪线外，平接媒体而不遮挡图片。
             }
-            canvas.translate(origin + left, titleTop); // 原生控件原点移到组首气泡内部。
-            if (!canvas.clipRect(0, 0, watched.getWidth(), watched.getHeight())) return; // 不允许阴影或背景画出标题框。
-            canvas.translate(-watched.getScrollX(), -watched.getScrollY()); // 模拟原生父级对子控件内部滚动的补偿。
-            watched.draw(canvas); // 由 TIM 绘制主昵称、字体、配色和遮罩。
-            report(8, "已在接收组首气泡内部、正文上方绘制本行原生昵称，外槽已收起。"); // 只有原生绘制返回才记录一次成功。
+            canvas.translate(origin + left, titleTop); // 把完整原生横排放到已核准的气泡标题起点。
+            if (!canvas.clipRect(0, 0, strip.getWidth(), strip.getHeight())) return; // 只裁剪到已完整容纳原生子项的横排边界。
+            strip.draw(canvas); // 保留 TIM 当前行所有可见的群主、管理员、自定义铭牌、等级和昵称绘制，不另造标签。
+            report(8, "已在组首气泡内绘制本行完整原生昵称横排，随同显示原生身份标记。"); // 不把某种具体角色是否存在写入日志。
         } catch (RuntimeException | LinkageError ignored) { // 自定义绘制异常不能中断消息列表。
             broken = true; // 禁止失败图形再次作画。
             target.postInvalidateOnAnimation(); // 下一次预绘制再撤销，不在遍历图层时移除自身。
@@ -432,7 +544,15 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         }
     }
 
-    private boolean stop() { // 无法无损放置时不循环申请空间。
+    private boolean recover() { // 只重试当前绑定的临时留位或外槽回写，绝不延时跨行复用。
+        if (recoveries >= 2 || !sameRow() || label(frame) != watched || !usable(watched)) return stop(); // 预算耗尽、归属变化或填充证据丢失时永久交还本轮。
+        recoveries++; // 在撤销前计数，重排和离窗不能刷新额度。
+        release(); // 只撤销仍等于本次写值的属性，宿主新内距留给下一轮做基线。
+        report(512, "组首外槽或留位被更新，已交回原生布局，下一次预绘制将限次复核同一行。"); // 只记录触发条件，不提前报告修复成功。
+        return false; // 先让原生重新布局，下一次预绘制仍需逐项确认。
+    }
+
+    private boolean stop() { // 归属失效、绘制异常或有限恢复失败时停止接管。
         boolean changed = nativeVisibility >= 0; // 只有改过布局才需要推迟本帧。
         restore(); // 关闭事件入口并交还控件。
         report(32, "组首昵称归属、绘制或留位未通过核验，已停止内绘并尝试恢复 TIM 布局。"); // 区分回退和等待异步填充。
@@ -454,7 +574,12 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
             added = false; // 防止旧回调重入时重复移除。
             undo(() -> host.getOverlay().remove(this)); // 归还原有覆盖层。
         }
-        if (nativeVisibility < 0) return; // 尚未接管外槽时无布局写入需要撤销。
+        LinearLayout shown = revealed; // 取出临时显示时的原生横排，禁止按新名称反查其他行。
+        revealed = null; // 先解除登记，避免显隐变化重入后重复撤销。
+        if (shown != null) undo(() -> { // 已交给原生交互的标题没有内绘留位，也须独立清理。
+            if (frame.getParent() == row && shown.getParent() == frame && watched != null && watched.getParent() == shown && frame.getVisibility() == View.VISIBLE) frame.setVisibility(View.GONE); // 仅撤回同一排仍保留的临时显示，尊重宿主后来写入的其他状态。
+        });
+        if (nativeVisibility < 0) return; // 没有内绘留位时不再改动布局。
         if (appliedTop >= 0) undo(() -> { // 顶边与时间底距独立恢复。
             if (host.getPaddingTop() == appliedTop) pad(originalTop); // 保留宿主或其他装饰后来修改的边距。
         });
@@ -464,7 +589,9 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         if (appliedWidth >= 0) undo(() -> { // 宽度最终基线由行装饰兜底。
             if (host.getMinimumWidth() == appliedWidth) host.setMinimumWidth(originalWidth); // 不回写后来申请的其他宽度。
         });
-        if (watched != null) undo(() -> watched.requestLayout()); // 让原生横排按权重和方向重测隐藏期间单独排版的标签。
+        LinearLayout oldStrip = strip; // 只归还本轮借用的真实横排。
+        strip = null; // 清除绘制来源，下一轮必须重新定位。
+        if (oldStrip != null && oldStrip.getParent() == frame) undo(oldStrip::requestLayout); // 按原生父级规格还原权重、边距和子项布局。
         undo(() -> { // 原始隐身状态不能被主动唤醒。
             if (frame.getParent() == row && frame.getVisibility() == View.GONE) { // 仅恢复仍在原行且仍收起的昵称槽，不覆盖宿主已接管的状态。
                 if (nativeVisibility == View.VISIBLE) frame.setVisibility(View.VISIBLE); // 原先可见时恢复显示，明确传入可见性常量。
@@ -485,7 +612,8 @@ final class SenderHeader extends ShapeDrawable implements TextWatcher, View.OnAt
         undo(() -> frame.removeOnLayoutChangeListener(this)); // 外槽还原不能重新安装旧标题。
         release(); // 先撤销图形、额外边距和可见性。
         undo(() -> watch(null)); // 仅移除本次延迟填写监听。
-        unconfirmed = null; // 不保留复用前控件引用。
+        confirmed = null; // 清空本轮身份确认，回收对象不能用作后续消息的依据。
+        firstInsertion = false; // 关闭迟到新建信号入口。
     }
 
     private static void report(int bit, String status) { // 仅由固定文案说明实际检测结果和动作。

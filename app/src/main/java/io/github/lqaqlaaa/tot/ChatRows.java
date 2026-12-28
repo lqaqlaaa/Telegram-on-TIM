@@ -221,24 +221,40 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         }
     }
 
-    static void confirmName(View target, View name) { // 仅接收已由本轮昵称监听确认的原生控件，不取昵称内容。
-        ChatRows adapter = installed; // 复用当前主线程绑定索引，避免为昵称另设全局监听。
-        if (adapter == null || name == null || Looper.myLooper() != Looper.getMainLooper()) return; // 未启用、缺标签或异步跨线程时不发布。
-        for (View row = target; row != null; row = row.getParent() instanceof View parent ? parent : null) { // 从实际消息主体向上找仍拥有它的整行。
-            if (!RowDecor.owns(row, target)) continue; // 旧装饰或不同消息主体不得更新当前确认记录。
-            WeakReference<Object> holder = adapter.holders.get(row); // 确认这一行仍登记在有效持有者上。
-            WeakReference<Object> item = adapter.items.get(row); // 对照最近一次成功绑定时的消息对象身份。
-            Object owner = holder == null ? null : holder.get(); // 持有者被释放时不尝试补建。
-            Object expected = item == null ? null : item.get(); // 只在本次回调中短暂引用当前对象。
-            if (owner == null || expected == null || !contains(row, name)) return; // 已跨行的控件不能提供昵称依据。
-            try { // 宿主在布局时也可能撤销行，失败不影响已有显示。
-                if (adapter.root.invoke(owner) != row || adapter.current.invoke(owner) != expected) return; // 拒绝已转交或提前换项的持有者。
-                if (adapter.holders.get(row) == holder) adapter.confirmed.put(row, new WeakReference<>(name)); // 仅允许同一轮登记票据留下弱控件信号。
-            } catch (Exception | LinkageError error) { // 反射失败只影响后续沿用，不传播到预绘制。
-                adapter.problem(error); // 诊断中不包含昵称或消息对象。
+    static boolean sameItem(View child, Object item) { // 正文未建立装饰时仍可通过行根和持有者证明普通文字的归属。
+        ChatRows adapter = installed; // 使用本次进程已完成安装的弱索引。
+        if (adapter == null || child == null || item == null || Looper.myLooper() != Looper.getMainLooper()) return false; // 不跨线程访问宿主视图。
+        if (!child.isAttachedToWindow()) return false; // 离窗预取或回收期间不能接管底图。
+        for (View row = child; row != null; row = row.getParent() instanceof View parent ? parent : null) { // 仅向上找最近有绑定记录的行，不遍历相邻控件。
+            WeakReference<Object> ticket = adapter.holders.get(row); // 不以列表索引代替本次持有者票据。
+            if (ticket == null) continue; // 略过正文及普通包装层。
+            WeakReference<Object> expected = adapter.items.get(row); // 用行索引核实迟到请求指向的消息对象。
+            Object owner = ticket.get(); // 只在本次同步检查持有模板。
+            if (owner == null || expected == null || expected.get() != item) return false; // 最近一行若已换项，拒绝回退到外层嵌套消息。
+            try { // 不调用任何宿主绑定或业务刷新方法。
+                if (adapter.root.invoke(owner) != row) return false; // 持有者必须仍反向指向同一根。
+                Object body = adapter.component.invoke(owner); // 仅读取消息组件类型以排除引用内部的文字。
+                if (body == null || !(BASE + "component.text.AIOTextContentComponent").equals(body.getClass().getName())) return false; // 非普通正文不能补色。
+                Object actual = adapter.current.invoke(owner); // 读取当前项后再次比较票据，拒绝查询期间的重入。
+                return RowWake.current(ticket, adapter.holders.get(row), item, actual) && contains(row, child) && child.isAttachedToWindow(); // 只有同项、同轮和同一父链同时成立才交接。
+            } catch (Exception | LinkageError error) { // 查询失败不修改宿主视图。
+                adapter.problem(error); // 只报告异常类别。
+                return false; // 由有界的正文补查决定是否还有预算。
             }
-            return; // 每个主体至多归属一条消息。
         }
+        return false; // 挂窗但还没有行根登记时等待下次检查。
+    }
+
+    static boolean confirmName(View target, View name) { // 成功登记才允许昵称监听器更新本地的已确认标记。
+        ChatRows adapter = installed; // 与文字修复共用当前主线程索引。
+        if (adapter == null || name == null || Looper.myLooper() != Looper.getMainLooper()) return false; // 不发布不完整或异步信号。
+        for (View row = target; row != null; row = row.getParent() instanceof View parent ? parent : null) { // 从实际消息主体向上寻找装饰所有者。
+            if (!RowDecor.owns(row, target)) continue; // 普通包装层不具备确认权限。
+            if (!live(row, target) || !contains(row, name)) return false; // 必须仍是同一条消息且标签没有离开该行。
+            adapter.confirmed.put(row, new WeakReference<>(name)); // 只保存可回收的原生标签，不保存名称内容。
+            return true; // 让调用方在登记完成之后再使用本次确认结果。
+        }
+        return false; // 已回收的行不能通过本地监听绕过检查。
     }
 
     static void width(View view, int value) { // 两处异步布局共用同一份原始宽度记录。

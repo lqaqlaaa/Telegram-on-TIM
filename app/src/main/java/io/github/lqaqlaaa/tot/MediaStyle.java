@@ -166,7 +166,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         }
     }
 
-    static Runnable reply(View target, boolean outgoing, boolean night, BubblePosition position) { // 保留原引用入口，正文只从内卡之后的同级控件定位。
+    static Runnable reply(View target, boolean outgoing, boolean night, BubblePosition position) { // 保留引用入口，把同一外框、原文卡和内容层交给正文复核。
         if (target == null || position == null || Looper.myLooper() != Looper.getMainLooper()) return NONE; // 非主线程及缺少分组信息时不修改宿主。
         Runnable undo = NONE; // 三层快照和竖标清理句柄就绪之后才开始写入。
         try { // 写入前再核对内卡归属，防止识别后发生重绑。
@@ -190,10 +190,10 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             Skin body = new Skin(content, null); // 内容层只调整内距，不替换其背景或内部视图。
             boolean dark = outer.installed == null ? outgoing || night : HostPalette.ink(fill) == 0xFFFFFFFF; // 可换底时以实际填色决定左标明暗，动态皮肤沿用原策略。
             Stripe stripe = new Stripe(card, outgoing, dark, density); // 只调左标对比度，不改引用标题和缩略图。
-            ReplyLayout lines = new ReplyLayout(); // 每次绑定独立保存卡片下方正文的对齐与颜色。
+            ReplyLayout lines = new ReplyLayout(); // 每轮只观察这一组引用视图，复用时与原文卡一起解除。
             undo = () -> { // 只捕获弱持有控件的清理对象，按写入逆序逐层恢复。
                 stripe.run(); // 先解除尺寸监听并只移除本次竖标。
-                lines.run(); // 恢复各段正文、子项和父层，避免居中修正泄漏到复用行。
+                lines.run(); // 解除本次挂窗和绘制监听，再归还卡后正文与专属包装的对齐。
                 body.restore(); // 交还内容层原有四边留白和方向模式。
                 inner.restore(); // 还原宿主内卡外距、背景和内距。
                 outer.restore(); // 最后恢复选择容器，时间和昵称应已由绑定端撤销。
@@ -204,7 +204,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             inner.pad(card, 0, 0, 0, 0); // 清掉夹层重复空白，竖标净空只由下一层提供。
             inner.compact(card, right, Math.max(1, Math.round(3f * density))); // 保留靠尾一侧安全区，引用与下方回复只隔三个密度像素。
             body.pad(content, Math.round(8f * density), edge, edge, vertical); // 物理左边容纳三 dp 宽的竖标与间隙，保留宿主右上角图标专用留位。
-            lines.apply(target, card, outer.installed == null ? 0 : fill); // 仅在替换外底后调整正文字色，保留动态皮肤下的原生对比度。
+            lines.apply(target, card, content, outer.installed, fill); // 允许正文晚挂；仅本次外底仍在时才补正文字色。
             stripe.attach(card); // 最后安装非触摸图形，背景和子控件绘制都不会吞掉竖标。
             if (outer.installed == null || inner.installed == null) Notice.SKIN.log("引用保留宿主动态背景，已单独应用紧凑间距并挂接左标。"); // 说明保留皮肤时仍执行的操作。
             else Notice.REPLY.log("引用已应用紧凑气泡和内卡，左标等待实际绘制。"); // 登记成功不等于已经出现在屏幕上。
@@ -225,7 +225,13 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         return content instanceof RelativeLayout && content.getParent() == card ? card : null; // 未知布局不冒险覆盖点击区域或预留时间行。
     }
 
-    private static boolean allowReply(View outer) { // 选择层和原文内卡分别保护交互状态，背景是否可换另作判断。
+    static boolean sameReply(View outer, View card, View content) { // 晚到回调只认最初三层对象，不凭复用后的相同编号寻找替身。
+        return replyTarget(outer) && card != null && card.getParent() == outer // 先验证选择容器和直属边界，绝不深入原文子树。
+                && matches(card, CARD_ID, "com.tencent.mobileqq.aio.msglist.holder.component.reply.ReplyTextRelativeLayout") // 内卡编号、类型和身份须同时匹配。
+                && content instanceof RelativeLayout && content.getId() == CONTENT_ID && content.getParent() == card; // 内容层被重建时旧绑定立即让出控制权。
+    }
+
+    static boolean allowReply(View outer) { // 绑定和迟到复核共用交互保护，动态背景另按安装对象判断。
         if (outer.isEnabled() && !outer.isSelected() && !outer.isActivated() && !outer.isPressed()) return true; // 允许保留动态皮肤的空闲卡片独立显示左标。
         Notice.PROTECTED.log("引用控件禁用、选中、激活或按压中，暂不改动布局。"); // 只报告保护原因，不读取选择内容。
         return false; // 避免当前交互的触摸边界发生变化。

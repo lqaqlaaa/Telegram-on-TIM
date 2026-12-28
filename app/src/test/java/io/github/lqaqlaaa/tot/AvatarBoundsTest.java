@@ -131,4 +131,33 @@ public class AvatarBoundsTest { // 所有输入均使用列表局部的整像素
         assertEquals(false, AvatarBounds.keepExit(true, false, false, true)); // 列表仍在前台时随布局变化定位。
         assertEquals(false, AvatarBounds.keepExit(false, true, true, true)); // 重绑清除提交资格后绝不借旧画面。
     }
+    @Test // 验证刚进入、刚离开与反向滚动交接，不能把测量失败当作离屏。
+    public void parksOnlyBeyondValidEdges() { // 上下边缘使用同一半开区间规则。
+        assertEquals(false, AvatarBounds.pastEdge(-70, 11, 10, 140)); // 顶部还剩一像素时继续显示。
+        assertEquals(true, AvatarBounds.pastEdge(-70, 10, 10, 140)); // 气泡刚离开时不复现原生行首。
+        assertEquals(true, AvatarBounds.pastEdge(140, 180, 10, 140)); // 反向刚离开底边也不复现。
+        assertEquals(false, AvatarBounds.pastEdge(139, 180, 10, 140)); // 一像素重新入屏立即接回。
+        assertEquals(false, AvatarBounds.pastEdge(9, 9, 10, 140)); // 折叠气泡不隐藏原生入口。
+        assertEquals(false, AvatarBounds.pastEdge(20, 60, 10, 10)); // 视口无效不能误报离屏。
+    }
+
+    @Test // 触控不能跨行间隙，备选点只能在单行完整可见区域内。
+    public void projectsNearTailWithoutInventingHitArea() { // 目标跨过一像素行间隙时核对两侧独立落点。
+        assertEquals(60L, AvatarBounds.withinRow(83, 40, 20, 100, 10, 160)); // 上行最多落到一百减四十。
+        assertEquals(101L, AvatarBounds.withinRow(83, 40, 101, 180, 10, 160)); // 下行从一百零一开始，离目标更近。
+        assertEquals(120L, AvatarBounds.withinRow(130, 40, 101, 180, 10, 160)); // 不把完整头像拖到可视底外。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.withinRow(83, 40, 101, 140, 10, 160)); // 少一像素不能转交。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.withinRow(8, 0, 0, 100, 0, 100)); // 空头像不是候选。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.withinRow(8, 40, Integer.MIN_VALUE, Integer.MIN_VALUE + 1, Integer.MIN_VALUE, 100)); // 极小坐标不能溢出为有效结果。
+    }
+
+    @Test // 交接时避免同距离的其他来源反复抢走真实按压。
+    public void protectsLiveGestureUntilBetterSourceAppears() { // 仅比较通过真实加载和本轮挂接校验的候选。
+        assertEquals(true, AvatarBounds.prefer(Long.MAX_VALUE, Long.MAX_VALUE, false, false)); // 行太短但仍可转交时应选出首个来源。
+        assertEquals(true, AvatarBounds.prefer(9, 9, false, false)); // 无手势平局时优先更靠尾部的行。
+        assertEquals(false, AvatarBounds.prefer(9, 9, false, true)); // 同误差不能打断原代理的长按。
+        assertEquals(true, AvatarBounds.prefer(9, 9, true, false)); // 已按住的后选者优先。
+        assertEquals(true, AvatarBounds.prefer(0, 9, false, true)); // 真实原生位置已经可达时进行交接。
+        assertEquals(false, AvatarBounds.prefer(12, 9, true, false)); // 手势不允许更远的候选逆向抢占。
+    }
 }

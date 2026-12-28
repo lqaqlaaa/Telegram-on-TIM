@@ -232,7 +232,8 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
         if (carrier.getTranslationX() != writtenX || carrier.getTranslationY() != writtenY) return false; // 宿主已接管任一轴时不冻结旧位置，也不覆盖新位移。
         AvatarBounds.Motion motion = interaction(); // 退场保留与正常定位遵守同样的按压和焦点保护。
         if (motion != AvatarBounds.Motion.FOLLOW) { // 在拒绝迁移时同时决定帧尾动作，避免辅助焦点和键盘焦点走不同路径。
-            placed = motion == AvatarBounds.Motion.HOLD; // 仅保留本模块已有的行内纵移；屏外停放的控件必须归位。
+            placed = motion == AvatarBounds.Motion.HOLD; // 只保持受保护的原生纵移，不延续已停放的屏外热区。
+            if (placed) leader = this; // 原生按压或焦点保留只属于本行，不再依附上帧代表。
             return false; // 焦点或原生按压结束后，下一帧自然恢复常规测量。
         }
         if (!avatar.isEnabled()) return false; // 不为已停用的头像设置新的绘制或触控位置。
@@ -451,10 +452,13 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             return false; // 普通弹窗失焦仍按真实列表几何计算。
         }
 
-        private boolean retainExit() { // 仅在末帧仍属于原绑定且可安全保留时跳过退场重排。
-            boolean lost = focusedOnce && !list.hasWindowFocus(); // 初次进窗没有焦点也不能跳过首帧。
-            if (!AvatarBounds.keepExit(committed, screen != null && screen.isFinishing(), lost, lost && transitioning())) return false; // 既非页面结束又无失焦转场时正常跟随。
-            if (!list.isAttachedToWindow() || nativeOnly()) return false; // 已离屏或触摸探索优先归还原生交互。
+        private boolean exiting() { // 页面退出时即使某个代表被回收，也要先阻断所有旧的代理手势。
+            boolean lost = focusedOnce && !list.hasWindowFocus(); // 首次尚未获焦不是离开。
+            return AvatarBounds.keepExit(!viewport.isEmpty(), screen != null && screen.isFinishing(), lost, lost && transitioning()); // 仅复用同一列表的有效裁剪范围，不能以此证明来源有效。
+        }
+
+        private boolean retainExit() { // 所有剩余来源和分段仍有效才可冻结，否则在原视口重做交接。
+            if (!committed || !list.isAttachedToWindow() || nativeOnly()) return false; // 新绑定、离屏或触摸探索都需逐行重新核验。
             boolean live = false; // 移除当前行后，旧的整层提交标志不能证明还留有有效来源。
             for (int i = 0; i < members.size(); i++) { // 确认没有换父、重绑或被宿主接管的旧分支。
                 AvatarRail b = members.get(i); // 只使用本列表已提交的绑定。
@@ -486,30 +490,39 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             }
         }
 
-        void removeBinding(AvatarRail old) { // 离开前清理同段临时状态，不向下一行出借头像。
-            AvatarRail source = old.leader; // 归还前只暂存代表身份，不缓存已回收行的外框或点击代理。
-            AvatarRail routed = old.relay == null ? null : old.relay.source; // 即使分段尚未完成提交，也要知道哪张覆盖图依赖这块热区。
-            members.remove(old); // 先排除已关闭或已换父的行，避免它让其他安全来源的退场校验必然失败。
-            old.reset(); // 无条件撤销本行绘制、热区、手势和仍归本模块的位移，退场也不延后。
-            release(old); // 移走真实来源时同步解除所有指向它的避让和代理，不允许其他行持有已回收的来源。
-            if (routed != null && routed != old) release(routed); // 缺少一个分段也不能继续显示依赖该热区的跨行头像。
-            boolean keep = false; // 默认按正常回收处理，不因上一帧正在退场就跳过核验。
-            if (committed && !members.isEmpty()) { // 首帧、重绑尚未提交或末行退出都没有可继承的画面。
-                try { // 退场判定会访问宿主窗口，异常不得阻止解绑和末行清理。
-                    keep = retainExit(); // 只复查剩余成员，兼容先回收普通同组行、后收到退场预绘制的顺序。
-                } catch (RuntimeException | LinkageError ignored) { // 无法证明新状态安全时回退到原生路径。
-                    report(1024, "头像：回收时无法确认剩余退场位置，已放弃保留并重新核验布局。"); // 只输出故障类别，不包含行信息。
+        private void interrupt(AvatarRail source) { // 把切断跨行关系与恢复原生位置分开，避免回收期间瞬间显示行首。
+            if (source == null) return; // 无关联的普通行不影响其他段。
+            source.stopDrawing(); // 缺少任一段后立即使旧画面及关联触摸失效。
+            for (int i = 0; i < members.size(); i++) { // 只处理还挂在当前列表、曾依赖失效关系的行。
+                AvatarRail b = members.get(i); // 已移除的来源不在此表，绝不借用它的头像。
+                if (b.relay != null && b.relay.source == source) b.clearRelay(); // 同步取消所有依赖原来源的按压及长按。
+                if (b.leader != source) continue; // 其余已对齐的段无需归位。
+                b.leader = null; // 断开旧来源引用，下一次预绘制必须重新确定同组关系。
+                b.placed = false; // 临时只保留本行自有位移，不准旧提交参与退场冻结。
+            }
+        }
+
+        void removeBinding(AvatarRail old) { // 回收只还原离开行，仍在屏内的真实控件在绘制前直接交接。
+            AvatarRail source = old.leader; // 仅用于同步断开旧的分组关系。
+            AvatarRail routed = old.relay == null ? null : old.relay.source; // 兼容触摸代理已装好、分组未提交的情况。
+            members.remove(old); // 先从活动表排除旧行。
+            old.reset(); // 解绑行立即归还位移和热区，绝不跨绑定保留。
+            interrupt(old); // 移除所有仍指向该行的分段或代表引用。
+            if (routed != old) interrupt(routed); // 缺少任一可见分段就不能继续使用原代理。
+            if (source != old && source != routed && source != null && source.drawing) interrupt(source); // 中间连接行消失也不能跨缺口沿用覆盖图。
+            invalidate(); // 立即移除覆盖层缓存的旧绘制指令。
+            if (!members.isEmpty()) { // 有剩余行时不能等待下一次手动滚动才重新交接。
+                committed = false; // 新组合即使在退场中也须重验，不能冻结半截热区。
+                try { // 窗口销毁中可能无法再判断焦点。
+                    holding = exiting(); // 无有效旧提交时只阻止退场代理，不借用原头像。
+                    if (holding) cancelGestures(); // 不等待预绘制才终止异步长按。
+                } catch (RuntimeException | LinkageError ignored) { // 判断失败不能中止解绑。
+                    holding = true; // 暂停跨行交互，直至下一次预绘制重新确认。
+                    cancelGestures(); // 窗口状态不明时取消已开始的转交。
                 }
+                list.invalidate(); // 唤醒真实列表的预绘制，在下一帧直接应用接替位置。
+                return; // 仍有挂接行，保留观察器。
             }
-            if (keep) { // 非来源且不承接热区的行离开时，其他安全位置不必闪回行首。
-                holding = true; // 先阻止新代理事件，避免取消旧手势期间重入投递。
-                cancelGestures(); // 不等待下一帧才停止剩余转交手势。
-            } else { // 正常滚动、重绑和不安全的退场都必须重新确定代表。
-                committed = false; // 作废旧布局，下一次预绘制重新计算真实接边。
-                if (source != old && source != routed) release(source); // 撤销尚未因来源或热区消失而清理的原组。
-            }
-            invalidate(); // 立即让旧覆盖绘制失效，只能重画仍有效的来源。
-            if (!members.isEmpty()) return; // 同一列表仍需共用预绘制监听。
             cancelRetry(); // 原列表不再有绑定，立即撤销排队的补帧。
             if (observer.isAlive()) observer.removeOnWindowFocusChangeListener(focus); // 与创建时的窗口监听成对解除。
             if (access != null) access.removeTouchExplorationStateChangeListener(this); // 末行离屏后解除系统服务引用。
@@ -538,9 +551,14 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
         }
 
         private void arrange() { // 先建立完整屏幕行序，再沿相邻的双向接边划分连续段。
-            if (!list.isShown() || !list.getLocalVisibleRect(visible)) return; // 无障碍启用时仍可移动真实节点，不再整层早退。
-            visible.offset(-list.getScrollX(), -list.getScrollY()); // 将宿主内容坐标换成覆盖层的窗口内坐标。
-            if (list.getClipToPadding() && !visible.intersect(list.getPaddingLeft(), list.getPaddingTop(), list.getWidth() - list.getPaddingRight(), list.getHeight() - list.getPaddingBottom())) return; // 不能盖住被裁去的上下内距。
+            if (!list.isShown() || !list.isAttachedToWindow()) return; // 真实离屏仍须在帧尾归还全部状态。
+            if (holding && getWidth() == list.getWidth() && getHeight() == list.getHeight()) { // 退场中有行被回收时，用同尺寸列表最后一次完整的视口重新分组。
+                visible.set(viewport); // 不用滑出或淡出时逐渐收窄的裁剪区把头像拉回原位。
+            } else { // 初次布局、正常滚动、尺寸变化和取消退出都按最新视口定位。
+                if (!list.getLocalVisibleRect(visible)) return; // 没有可见区域不建立触控。
+                visible.offset(-list.getScrollX(), -list.getScrollY()); // 还原到覆盖层的列表局部坐标。
+                if (list.getClipToPadding() && !visible.intersect(list.getPaddingLeft(), list.getPaddingTop(), list.getWidth() - list.getPaddingRight(), list.getHeight() - list.getPaddingBottom())) return; // 不侵入裁剪内边距。
+            }
             if (!viewport.equals(visible)) { // 祖先裁剪或键盘改变可视底时刷新遮罩。
                 viewport.set(visible); // 保存本帧有效范围。
                 invalidate(); // 即使头像位置未变也要刷新可见部分。
@@ -608,31 +626,93 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             return true; // 该分段没有已知的交互冲突。
         }
 
-        private boolean route(AvatarRail source, AvatarRail dest, int from, int until) { // 每行只转交可见交集，完整头像可跨越两个行根。
+        private static final class Segment { // 每个槽只在本次预检与提交之间暂存引用。
+            AvatarRail dest; // 接收可见热区的当前绑定。
+            Relay before, next; // 保存试装前的代理和待提交实例，允许按所有权回滚。
+            int left, origin, top, bottom; // 分离整张头像原点与分段局部上下界。
+        }
+
+        private final ArrayList<Segment> segments = new ArrayList<>(); // 每个列表独立复用分段计划，不缓存头像或业务数据。
+        private int used; // 本轮已预检通过的分段数量。
+        private boolean staging; // 防止同步回调重入覆盖未完成的计划。
+
+        private boolean plan(AvatarRail source, AvatarRail dest, int from, int until) { // 只预检整段可达性，不能在发现后续缺口前触碰现有热区。
             if (Build.VERSION.SDK_INT < 29 || !(dest.row instanceof ViewGroup host) || !host.isEnabled() || !host.isShown() || !flat(host)) return false; // 不能核实热区时回到原生布局。
             int base = localTop(host); // 行根可能不是列表的直接子项。
             int left = source.homeX - (xy[0] - listX); // 保持真实头像栏位。
             int top = from - base; // 可见分段相对行根的上沿。
             int width = source.avatar.getWidth(); // 沿用实际头像宽度。
             if (left < 0 || top < 0 || (long) left + width > host.getWidth() || until - base > host.getHeight()) return false; // 分段必须完全处于接收行内。
-            if (host.getTouchDelegate() != null && host.getTouchDelegate() != dest.relay) return false; // 不强占宿主已有代理。
-            if (!vacant(dest, host, left, top, width, until - from, 10)) return false; // 点击区不能覆盖其他可操作控件。
-            Relay old = dest.relay; // 同源且未被替换的代理随滚动复用。
-            if (old == null || old.source != source || !old.owned()) { // 仅在建立或切换真实来源时申请代理。
-                dest.clearRelay(); // 结束旧位置的手势。
-                if (host.getTouchDelegate() != null) return false; // 撤销过程中宿主可能已接管。
-                dest.relay = dest.new Relay(source, new Rect(left, top, left + width, until - base)); // 首次构造即采用可见热区。
-                host.setTouchDelegate(dest.relay); // 不替换原生点击和长按监听。
+            if (dest.closed || dest.layer != this || dest.item.getParent() != list || !inside(host, dest.item)) return false; // 换父或解绑的行不再承接热区。
+            if (host.getTouchDelegate() != dest.relay || (dest.relay != null && !dest.relay.owned())) return false; // 宿主接管或旧来源失效时不能替换现有代理。
+            if (!vacant(dest, host, left, top, width, until - from, 10)) return false; // 正文、其他控件和已有代理优先。
+            if (used == segments.size()) segments.add(new Segment()); // 仅当分段数量突破历史容量时扩充暂存区。
+            Segment part = segments.get(used++); // 每个分段独占一份未公开的计划。
+            part.dest = dest; // 记录本次已验证的接收行。
+            part.before = dest.relay; // 留下可核对的旧实例，不改变其热区和手势。
+            part.left = left; // 完整头像与分段共用横向原点。
+            part.origin = source.wanted - base; // 完整头像的纵向原点可能落在上一行。
+            part.top = top; // 仅本行可见部分可接收按下。
+            part.bottom = until - base; // 保存本段独占的下边界。
+            return true; // 尚未调用任何代理写入、取消或触摸操作。
+        }
+
+        private void rollback(Segment part) { // 仅撤销本次试装，已有代理的坐标和长按始终未改。
+            if (Build.VERSION.SDK_INT < 29 || part.next == null || part.next == part.before) return; // 未试装或复用原代理的段没有写入可撤。
+            AvatarRail dest = part.dest; // 只访问预检过的原接收行。
+            try { // 个别宿主拒绝恢复时仍要继续撤销其他分段。
+                if (dest.row.getTouchDelegate() != part.next) return; // 绝不覆盖安装期间宿主新设的代理。
+                Relay old = part.before; // 只允许恢复试装前同一绑定拥有的实例。
+                boolean live = old != null && dest.relay == old && dest.layer == this && !dest.closed && dest.item.getParent() == list && inside(dest.row, dest.item) && old.source.layer == this && !old.source.closed && old.source.avatar == old.target && old.source.linked(); // 两端失效或目标换人时只移除试装代理。
+                dest.row.setTouchDelegate(live ? old : null); // 不重放按下，不取消仍由原热区处理的长按。
+            } catch (RuntimeException | LinkageError ignored) { // 未发布的候选无法通过归属检查，不能接收事件。
+                report(2048, "头像：宿主拒绝撤回临时热区，已停止本次转交。"); // 只报告故障类型。
             }
-            Relay link = dest.relay; // 回读实际安装结果。
-            if (link == null || !link.owned()) return false; // 不把写入本身视为可安全转交。
-            int origin = source.wanted - base; // 完整头像可能始于屏外或上一行。
-            if (link.left != left || link.top != origin || link.hit.top != top || link.hit.bottom != until - base || link.hit.width() != width) link.cancel(); // 热区位移后不能把旧长按带到新位置。
-            link.left = left; // 转交使用整张头像的局部原点。
-            link.top = origin; // 下半段触摸保持其实际纵坐标。
-            link.hit.set(left, top, left + width, until - base); // 只接收本行可见部分的按下事件。
-            dest.keepRelay = true; // 全部分段核验结束后才统一提交。
-            return true; // 此时尚未移动任何原生控件。
+        }
+
+        private boolean install(AvatarRail source, int width) { // 完整覆盖后先试装，全部回读成功才改变旧手势或坐标。
+            if (Build.VERSION.SDK_INT < 29 || used == 0) return false; // 低版本无法公开核实代理所有权，保持原生交互。
+            boolean verified = false; // 所有目标确认前的退出都需要撤销试装。
+            try { // 旧代理在整个可失败阶段保持原始几何与手势归属。
+                for (int i = 0; i < used; i++) { // 逐行核实预检到安装之间是否发生接管。
+                    Segment part = segments.get(i); // 只使用此次分段计划。
+                    AvatarRail dest = part.dest; // 拒绝向其他绑定投递。
+                    if (dest.closed || dest.layer != this || dest.relay != part.before || dest.row.getTouchDelegate() != part.before) return false; // 占用变化时整次回滚。
+                    Relay old = part.before; // 相同目标可延迟更新，不提前取消按下。
+                    if (old != null && old.source == source && old.target == source.avatar) { // 原来源和外框都没有变化。
+                        part.next = old; // 未通过全部复核前不改原代理的矩形。
+                    } else { // 仅切换真实来源或首次建立时试装新代理。
+                        part.next = dest.new Relay(source, new Rect(part.left, part.top, part.left + width, part.bottom)); // 独立热区不与旧代理共享可变矩形。
+                        dest.row.setTouchDelegate(part.next); // 暂不发布到行绑定，试装代理不能通过事件归属检查。
+                    }
+                }
+                if (source.layer != this || !source.hasPhoto() || !source.avatar.isEnabled() || nativeOnly()) return false; // 安装引发解绑、图片撤销或辅助切换时不能交接。
+                for (int i = 0; i < used; i++) { // 所有安装完成后再统一回读，避免后装分段替换先装分段。
+                    Segment part = segments.get(i); // 成功条件包括当前行和原生来源两端。
+                    AvatarRail dest = part.dest; // 用行实例而非消息数据校验绑定。
+                    if (dest.closed || dest.layer != this || dest.item.getParent() != list || !inside(dest.row, dest.item) || !dest.row.isShown() || !dest.row.isEnabled() || dest.relay != part.before || dest.row.getTouchDelegate() != part.next || part.next.target != source.avatar) return false; // 缺少一段也不能发布。
+                }
+                verified = true; // 到此才允许统一提交，不再需要回滚。
+            } catch (RuntimeException | LinkageError ignored) { // 宿主拒绝试装时仍可尝试原有备用位置。
+                return false; // 先进入清理分支，避免半套热区遗留。
+            } finally { // 回读失败、异常和中途退出共用回退路径。
+                if (!verified) for (int i = used - 1; i >= 0; i--) rollback(segments.get(i)); // 按安装逆序撤销本轮新增的代理。
+            }
+            for (int i = 0; i < used; i++) { // 不调用宿主代码，先统一发布已经核准的分段。
+                Segment part = segments.get(i); // 复用时只在最终位置发生变化才需取消。
+                Relay link = part.next; // 此代理已通过宿主回读。
+                if (link == part.before && link.left == part.left && link.top == part.origin && link.hit.top == part.top && link.hit.bottom == part.bottom && link.hit.width() == width) part.before = null; // 同源同位的备用长按保持原样。
+                link.left = part.left; // 更新真实头像横向原点。
+                link.top = part.origin; // 下半段触摸仍使用完整头像纵向原点。
+                link.hit.set(part.left, part.top, part.left + width, part.bottom); // 一次替换最终有效的局部热区。
+                part.dest.relay = link; // 所有试装已确认，发布触摸归属。
+                part.dest.keepRelay = true; // 帧尾只清理未选中的旧代理。
+            }
+            for (int i = 0; i < used; i++) { // 所有分段已发布才允许取消动作触发宿主回调。
+                Relay retired = segments.get(i).before; // 只剩失效来源或真正发生位移的旧热区。
+                if (retired != null) retired.cancel(); // 不把原有按压投给另一行或另一人。
+            }
+            return true; // 完整转交后才允许绘制覆盖头像。
         }
 
         private boolean forward(AvatarRail source, int start, int end) { // 完整覆盖可见热区后才允许绘制跨行图像。
@@ -643,14 +723,26 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             int cursor = Math.max(y, viewport.top); // 顶部已滚出的部分不接收点击。
             int bottom = (int) Math.min((long) y + h, viewport.bottom); // 底部刚进入时只转交可见部分。
             if (cursor >= bottom) return false; // 离屏后不保留代理。
-            for (int i = start; i <= end && cursor < bottom; i++) { // 每个已确认接边的行只试一次。
-                AvatarRail dest = at(i); // 也允许借用来源上方的同组行，不限制滚动方向。
-                int until = AvatarBounds.coveredUntil(cursor, bottom, dest.itemTop, dest.itemBottom); // 计算当前行实际能承接的部分。
-                if (until == cursor) continue; // 未覆盖的行和间隙不能虚增可操作面积。
-                if (!route(source, dest, cursor, until)) return false; // 任一段失败时由提交阶段整段撤回。
-                cursor = until; // 下一行只能从已经覆盖的位置继续。
+            if (staging) return false; // 同步回调不能重入并改写另一轮尚未完成的计划。
+            staging = true; // 从只读预检到归还暂存引用均由本次尝试独占。
+            try { // 间隙、冲突和安装失败均须释放临时引用，不影响后续备选落点。
+                for (int i = start; i <= end && cursor < bottom; i++) { // 第一遍只核对真实接边内的可见分段。
+                    AvatarRail dest = at(i); // 只取同一列表本帧登记的行。
+                    if (dest == null || dest.itemTop > cursor) return false; // 出现一像素空隙也不能在上行先装半段代理。
+                    int until = AvatarBounds.coveredUntil(cursor, bottom, dest.itemTop, dest.itemBottom); // 每段都必须从已确认的终点继续。
+                    if (until == cursor) continue; // 跳过已完全位于目标上方的行。
+                    if (!plan(source, dest, cursor, until)) return false; // 任一行拒绝即丢弃计划，已生效的备用热区保持不动。
+                    cursor = until; // 只按已通过预检的范围推进。
+                }
+                if (cursor != bottom || !install(source, w)) return false; // 触底以前绝不写代理，安装失败完成回滚后才选择备用位置。
+            } finally { // 不跨帧引用来源、旧代理或接收行。
+                while (used > 0) { // 复用空槽，不为逐像素滚动分配临时对象。
+                    Segment part = segments.get(--used); // 倒序收回本次全部暂存段。
+                    part.dest = null; // 不让列表层通过临时计划保活回收行。
+                    part.before = part.next = null; // 解除旧代理及候选对原头像的引用。
+                }
+                staging = false; // 允许备用尝试从空计划开始。
             }
-            if (cursor != bottom) return false; // 不让局部缺失热区的头像进入覆盖绘制。
             if (!source.drawing || source.drawX != x || source.drawY != y || source.drawWidth != w || source.drawHeight != h) invalidate(); // 图像新增或几何改变时才主动刷新。
             source.drawX = x; // 与热区一致的头像栏位置。
             source.drawY = y; // 贴组尾或视口底边。
@@ -660,49 +752,89 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
             return true; // 接下来才允许避让原生位置。
         }
 
+        private boolean nearby(AvatarRail source, int start, int end, long nativeGap) { // 精确位置跨越行间隙时，优先在同一段内贴近目标，而非跳回组首。
+            if (overlayBlocked || Build.VERSION.SDK_INT < 29) return false; // 无法安全转交时只使用原生路径。
+            int wanted = source.wanted; // 保存原锚点，失败不得影响真实头像的原生回退。
+            int height = source.avatar.getHeight(); // 按完整头像热区检查可用高度。
+            int best = -1; // 尚未找到比原生位置更接近目标的可操作行。
+            for (int i = start; i <= end; i++) { // 只查刚核过上下接边的同段行。
+                AvatarRail dest = at(i); // 不越过提示行、其他发送者或未知模板。
+                long y = AvatarBounds.withinRow(wanted, height, dest.itemTop, dest.itemBottom, viewport.top, viewport.bottom); // 备选落点必须能整张放进一行。
+                if (y == AvatarBounds.HIDDEN || y == wanted) continue; // 不重复尝试已拒绝的相同热区。
+                long gap = Math.abs(y - wanted); // 以原组尾为基准，不叠加多次裁剪误差。
+                if (gap >= nativeGap || gap >= height) continue; // 不将头像移到不相交的远处，原生路径相同或更好时也不接管。
+                best = i; // 保存最近的单行承接者。
+                source.wanted = (int) y; // 与后续触摸和绘制共用同一坐标。
+                nativeGap = gap; // 后续行只有更接近目标才可替换。
+            }
+            if (best >= 0 && forward(source, best, best)) return true; // 同样必须通过空闲性、原生代理及整段覆盖核验。
+            source.wanted = wanted; // 失败不发布任何备选位置。
+            return false; // 调用方统一归还未完成的热区。
+        }
         private void place(int start, int end, AvatarRail first, AvatarRail last) { // 当前连续段所有候选共用组首和组尾边界。
             boolean separate = nativeOnly(); // 触摸探索时保留每个原生节点，只移动真实控件。
             AvatarRail source = null; // 不借用已脱离窗口的组首，也不提升宿主隐藏占位框。
             long distance = Long.MAX_VALUE; // 按原生能达到的位置选择离目标最近的候选。
             int bottom = last.position.joinBottom() && last.itemBottom >= viewport.bottom ? Math.max(last.bubbleBottom, viewport.bottom) : last.bubbleBottom; // 组尾尚未挂接时延续吸底，真实组尾使用底图下沿。
-            for (int i = start; i <= end; i++) { // 多张可见头像不再导致整段退出。
+            boolean outside = AvatarBounds.pastEdge(first.bubbleTop, bottom, viewport.top, viewport.bottom); // 气泡已离屏并不等于原生行首也刚好被裁走。
+            for (int i = start; i <= end; i++) { // 从本帧所有真实候选中选取唯一代表。
                 AvatarRail b = at(i); // 没有图片的行仍提供接边和热区。
                 b.refresh(); // 允许宿主挂接后才创建的头像进入候选。
                 b.ready = false; // 每帧重新确认真实外框和图片。
                 if (!b.hasFrame()) continue; // 隐藏、占位和已换父的头像都不能参与移动。
-                if (!b.loaded) { // 原生头像图像可能迟于外框和气泡首次布局。
-                    separate = true; // 只预移本行原生外框，不转交、不停放也不冒用空图。
-                    unsettled = true; // 等待宿主加载完成后再核对是否可以合组。
-                }
                 if (!b.measure()) { // 焦点、按压、动画或原有代理使分支不能安全迁移。
                     unsettled = true; // 进场动画或宿主回写可能只持续数帧，有限复核后仍尊重宿主。
                     separate = true; // 只在当前组保留各自入口，其他组照常随动。
                     continue; // 其他行仍可移动自己独立的头像。
                 }
-                long y = AvatarBounds.anchor(first.itemTop, first.bubbleTop, bottom, viewport.top, viewport.bottom, b.avatar.getHeight()); // 以组尾和视口共同决定落点，允许边缘部分露出。
-                if (y == AvatarBounds.HIDDEN) continue; // 完全离屏时不保留旧显示。
+                if (outside && !separate && b.loaded) { // 行留白仍露出时不能在帧尾把原头像闪回行首。
+                    b.clearRelay(); // 离屏的一瞬间撤销按压和长按。
+                    b.stopDrawing(); // 不再显示上帧的覆盖图。
+                    b.leader = b; // 仅停放自己的原生外框，不借其他人或旧绑定。
+                    b.placed = true; // 下帧重新进入视口时按当前坐标直接接回。
+                    b.shift(true); // 图像和真实触摸区域一同退出，不留透明热点。
+                    continue; // 离屏行不能参加当前组的代表选择。
+                }
+                if (!b.loaded) { // 图片尚未到达时仅预排自身，不能迫使已有真实来源回跳。
+                    unsettled = true; // 利用本次绑定的有限补查等待原生图片。
+                    if (b.relay != null && b.relay.source == b) b.clearRelay(); // 仅撤销空图自身的失效代理，替其他真实头像承接的手势留待整组决定。
+                    b.stopDrawing(); // 空图不得沿用之前的覆盖画面。
+                    long own = AvatarBounds.anchor(b.itemTop, b.bubbleTop, b.bubbleBottom, viewport.top, viewport.bottom, b.avatar.getHeight()); // 只在本行气泡范围内预定位。
+                    long reach = AvatarBounds.nearest(own, b.low, b.high); // 外框必须留在可操作的原生范围内。
+                    if (reach != AvatarBounds.HIDDEN) { // 不能定位时由帧尾恢复宿主原状。
+                        b.nearest = (int) reach; // 保存空外框本行位置，不提供跨行来源。
+                        b.shift(false); // 放回真实横坐标并只作本行纵向预排。
+                        b.placed = true; // 本帧保留此次预定位。
+                        b.leader = b; // 候选未就绪，不与其他来源共享身份。
+                    }
+                    report(512, "头像：原生外框等待图片就绪，不作为跨行来源。"); // 只提示等待状态。
+                    continue; // 空框不参与距离比较，也不替代已加载头像。
+                }
+                long y = AvatarBounds.anchor(first.itemTop, first.bubbleTop, bottom, viewport.top, viewport.bottom, b.avatar.getHeight()); // 组尾进入视口时沿用原连续曲线。
+                if (y == AvatarBounds.HIDDEN) continue; // 无障碍、无效区间保留原生位置。
                 long near = AvatarBounds.nearest(y, b.low, b.high); // 优先让真实外槽原生承接点击。
                 b.wanted = (int) y; // 有效目标已限制在整数区间。
                 b.nearest = near == AvatarBounds.HIDDEN ? b.homeY : (int) near; // 过短的行无法原生平移时仍可提供跨行来源。
                 b.ready = true; // 已确认为可恢复且有真实内容的候选。
                 long gap = near == AvatarBounds.HIDDEN ? Long.MAX_VALUE : Math.abs(near - y); // 优先原生可达的头像，不额外安装触摸代理。
-                if (gap <= distance) { // 距离相同保留靠近组尾的一行。
+                if (AvatarBounds.prefer(gap, distance, b.gesture != null, source != null && source.gesture != null)) { // 同误差时优先已有手势，避免重复取消静止长按。
                     source = b; // 一段只选择一个代表头像。
                     distance = gap; // 不读取身份或比较图像。
                 }
             }
             if (source == null) { // 没有可以安全移动的原生照片时不制造占位。
+                for (int i = start; i <= end; i++) at(i).clearRelay(); // 确认整组无来源后才撤销旧热区，包括已独立预排的空框行。
                 if (first.bubbleTop < viewport.bottom && bottom > viewport.top) unsettled = true; // 仅为实际可见的缺图段申请补查。
                 if (first.bubbleTop < viewport.bottom && bottom > viewport.top) report(8, "头像：当前段暂无可移动的已加载头像，保留原生控件并等待后续布局。"); // 只报告首次实际未命中。
                 return; // 帧尾归还未使用的位移，只允许本次绑定剩余的补查机会。
             }
-            boolean cross = !separate && distance != 0 && forward(source, start, end); // 原生路径能够准确对齐时完全不使用覆盖层。
+            boolean cross = !separate && distance != 0 && (forward(source, start, end) || nearby(source, start, end, distance)); // 先对齐组尾，失败后只允许更近且整块可操作的落点。
             if (!cross && (distance == Long.MAX_VALUE || source.nearest >= viewport.bottom || (long) source.nearest + source.avatar.getHeight() <= viewport.top)) separate = true; // 原生代表落在视口外或无法容纳时，不能把组内其他可见入口移走。
             for (int i = start; i <= end; i++) { // 全段核验后才统一提交视觉和触摸位置。
                 AvatarRail b = at(i); // 包括仅接收点击的无头像行。
                 if (!cross || !b.keepRelay) b.clearRelay(); // 任一热区失败则成组撤销已装部分。
                 if (!cross || b != source) b.stopDrawing(); // 保证同段最多一张覆盖图。
-                if (separate && !b.ready) continue; // 无法接管的行在帧尾按所有权清理或冻结。
+                if (!b.ready && (separate || b.placed)) continue; // 独立预排的空外框和受保护的原生按压不接受避让。
                 b.leader = separate ? b : source; // 记录真实代表，回收时区分来源、热区承接行和普通同组行。
                 b.placed = true; // 只有提交的热区或原生位移才允许保留。
                 if (!b.ready) { // 本行仅提供分组边界或热区。
@@ -716,8 +848,7 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
                 }
                 b.shift(!separate && (cross || b != source)); // 只对已由可操作代表替代的入口做整体避让。
             }
-            if (!source.loaded) report(512, "头像：原生外框已完成布局，等待图片就绪，暂不转交跨行点击。"); // 不能把预定位误报为已显示真实图片。
-            else if (cross) report(1, "头像：已按组尾和可视底跨行定位，可见热区已转交原生头像。"); // 记录实际走通的转交路径。
+            if (cross) report(1, "头像：已在组尾或可视底附近定位，可见热区已转交原生头像。"); // 既包含精确对齐，也包含同组安全单行落点。
             else if (separate) report(16, "头像：触摸探索、独立交互或空间限制，保留各行原生入口并在行内定位。"); // 说明没有合并的原因。
             else if (distance != 0) report(2, "头像：跨行热区无法完整转交，已采用最接近目标的原生位置。"); // 触摸冲突不再导致全段停用。
             else report(32, "头像：已用原生控件对齐组尾或可视底，保留原生点击与长按。"); // 不将单纯注册监听误报为实际对齐。
@@ -725,13 +856,12 @@ final class AvatarRail implements View.OnAttachStateChangeListener, View.OnLayou
 
         @Override // 每个列表只使用一处预绘制回调处理当前挂接行。
         public boolean onPreDraw() { // 不取消宿主绘制，不用定时器推动滚动。
-            if (members.isEmpty()) return true; // 末行移除后的在途观察器快照不应操作旧列表。
+            if (members.isEmpty() || staging) return true; // 末行已移除或安装代理期间同步重入时，不能复用尚未收回的暂存段。
             boolean complete = false; // 一旦中断不能保留未提交完的位移和代理。
             try { // 特殊宿主布局不能阻断聊天页面。
-                holding = retainExit(); // 先核对退场资格，再决定能否清空上一帧的提交标志。
-                if (holding) { // 窗口过渡不能把已对齐的头像闪回行首。
-                    cancelGestures(); // 预绘制先于回收时也禁止退出期间继续触发延迟长按。
-                } else { // 首帧、重绑、返回和正常滚动均以最新几何为准。
+                holding = exiting(); // 退场期间即使需要重新交接，也不能接收新的代理点击。
+                if (holding) cancelGestures(); // 冻结与重新布局两条路径都终止原有长按。
+                if (!holding || !retainExit()) { // 仅完整安全的退场提交可以直接留用，其他情况按实时成员重新核验。
                     unsettled = true; // 视口暂不可用时也有有限补帧机会。
                     for (int i = 0; i < members.size(); i++) { // 在本帧重新核验所有提交和转交资格。
                         AvatarRail b = members.get(i); // 仅检查当前列表的活绑定。
