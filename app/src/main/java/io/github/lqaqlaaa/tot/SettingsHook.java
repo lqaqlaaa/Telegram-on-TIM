@@ -173,7 +173,7 @@ final class SettingsHook implements Application.ActivityLifecycleCallbacks { // 
         private int reserved; // 跟踪仅由本行增加的空间，避免覆盖后续宿主修改。
         private boolean reported; // 同一实例首次确认可见后才记录一次成功。
 
-        Entry(Activity host, FrameLayout root, View list, View bar, View shield, Probe probe) { // 为当前设置页创建原生按钮，拒绝隐式启动新页面。
+        Entry(Activity host, FrameLayout root, View list, View bar, View shield, Probe probe) { // 为当前设置页创建入口；独立窗口必须经显式选路。
             super(host, null, 0); // 使用当前活动的主题和窗口，不沿用默认凸起按钮样式。
             this.root = root; // 固定本行所归属的片段视图，不借用其他窗口布局。
             this.probe = probe; // 仅在本轮恢复期间允许异步更新。
@@ -186,23 +186,35 @@ final class SettingsHook implements Application.ActivityLifecycleCallbacks { // 
             minimum = Math.round(48 * density); // 保证按钮与剩余列表各自具备基本触摸高度。
             int pad = Math.round(10 * density); // 为放大字体和换行保留上下留白。
             setVisibility(INVISIBLE); // 在确认原列表已让出空间以前不接管任何点击。
-            setText("TOT 外观设置"); // 直接提供读屏可朗读的入口名称。
+            boolean independent = ClientWindowRouting.ready(); // 只在已安装独立窗口路由的进程中提供明确的新入口。
+            setText(independent ? "TOT 独立外观（长按旧版设置）" : "TOT 外观设置"); // 分开两种路径，避免把旧设置称为独立页。
             setTextSize(16); // 字号使用系统缩放的 sp。
             setGravity(Gravity.CENTER); // 让按钮文字与整行触摸范围居中对齐。
             setMinHeight(minimum); // 保证常规字号下的最小触摸高度。
             setPaddingRelative(pad, pad, pad, pad); // 允许控件随文字实际高度增长。
             setAccessibilityTraversalAfter(list.getId()); // 原生导航与列表顺序不变，入口排在列表之后。
             tint(host); // 使用与模块其他控件一致的主题来源。
-            setOnClickListener(view -> { // 只处理本行的点击，不覆盖宿主监听器。
-                try { // 对话框创建失败时允许用户继续操作原设置页。
-                    if (!isShown() || !hasWindowFocus() || getParent() == null) return; // 避免已离开窗口或对话框前台时再次打开。
-                    if (!valid() || !this.probe.active()) return; // 令牌过期或列表已更换时禁止旧按钮弹窗。
-                    if (current(host, fragment(host)) != root) return; // 点击时再次核对片段，防止重建后旧控件误触发。
-                    SettingsActivity.show(host); // 交由设置面板在当前 Activity 内弹出，不启动外部 Activity。
-                } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) { // 隔离旧窗口或面板接口异常。
-                    TotEntry.log("无法打开 TOT 外观设置：" + failure.getClass().getSimpleName()); // 不输出异常正文和用户信息。
+            setOnClickListener(view -> openAt(host, independent)); // 点击只选择一个入口，失败时不会改走另一条路线。
+            if (independent) { // 为已经启用的旧开关提供显式选项，而非独立页的回退。
+                setOnLongClickListener(view -> { // 用户主动选择旧版设置时保留之前的配置能力。
+                    openAt(host, false); // 明确调用旧版面板，不尝试打开独立窗口。
+                    return true; // 消费长按，避免松手时又打开独立页。
+                });
+            }
+        }
+
+        private void openAt(Activity host, boolean independent) { // 在片段和窗口身份未过期时才响应用户动作。
+            try { // 窗口检查失败时仅记录，不启动其他页面。
+                if (!isShown() || !hasWindowFocus() || getParent() == null) return; // 忽略已经离开窗口或被其他界面挡住的入口。
+                if (!valid() || !probe.active() || current(host, fragment(host)) != root) return; // 再核对本轮真实片段及页面归属。
+                if (independent) { // 新路径启动前不构造旧版对话框。
+                    if (!ClientWindowRouting.open(host)) android.widget.Toast.makeText(host, "暂时无法打开 TOT 独立外观。", android.widget.Toast.LENGTH_SHORT).show(); // 启动被拒绝时只提示，不自动恢复或启动旧页。
+                } else { // 旧入口仅在未开放独立窗口或用户明确长按时使用。
+                    SettingsActivity.show(host); // 保留原有配置和关闭旧功能的路径。
                 }
-            });
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) { // 不把宿主生命周期问题抛出到点击分发。
+                TotEntry.log("无法打开 TOT 外观设置：" + failure.getClass().getSimpleName()); // 仅记录异常类别，不收集输入或用户数据。
+            }
         }
 
         private void tint(Activity host) { // 只更新新增行，不改变宿主的配色与背景。

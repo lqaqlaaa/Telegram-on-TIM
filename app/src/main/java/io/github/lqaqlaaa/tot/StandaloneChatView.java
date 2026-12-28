@@ -1,11 +1,16 @@
 package io.github.lqaqlaaa.tot; // 只与同包的会话契约、时间线和纯外观计算共享数据。
 
+import android.content.BroadcastReceiver; // 在页面挂载期间接收系统配置事件，不轮询明暗。
 import android.content.Context; // 构建本页自己的控件。
-import android.content.res.Configuration; // 跟随系统昼夜模式。
+import android.content.Intent; // 只识别 Android 的配置变化广播。
+import android.content.IntentFilter; // 将接收器限制在这一类系统事件。
+import android.content.res.Configuration; // 掩取 Android 的夜间配置位。
+import android.content.res.Resources; // 从系统资源读全局配置，并为控件新建独立主题。
 import android.graphics.Color; // 计算自选气泡与正文的对比度。
 import android.graphics.Rect; // 保存本窗口扣除遮挡后的可见范围。
 import android.graphics.Typeface; // 区分标题、昵称和普通正文。
 import android.graphics.drawable.GradientDrawable; // 独立绘制气泡与日期底板。
+import android.os.Build; // 为系统强制变暗开关和广播注册选择兼容的 API。
 import android.os.Looper; // 把异步返回的状态移交主线程。
 import android.text.Editable; // 监听用户输入后的真实文本。
 import android.text.InputType; // 保留多行编辑和换行能力。
@@ -46,7 +51,7 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
     private final Actions actions; // 仅持有此页约定的三个动作。
     private final AtomicLong version = new AtomicLong(); // 每次发布快照分配递增序号。
     private final LinearLayout header, composer; // 标题区和编辑区不随列表一起回收。
-    private final TextView title, status, send; // 保存页面级文字和发送入口。
+    private final TextView back, title, refresh, status, send; // 保留标题与所有文字动作，以便直接更新其颜色。
     private final TextView readOnlyNotice; // 只读提示独占底栏，不覆盖会话状态或历史列表。
     private final EditText draft; // 所有状态共用同一个输入框。
     private final ListView messages; // 保留滚动和可见子项。
@@ -54,34 +59,42 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
     private final Rect visible = new Rect(); // 重用可见矩形，避免布局期间反复分配。
     private final int[] origin = new int[2]; // 只测量本页在屏幕中的位置。
     private final ViewTreeObserver.OnGlobalLayoutListener fitWindow = this::fitVisibleArea; // 以同一实例注册和解除键盘观察。
+    private final BroadcastReceiver systemConfig = new BroadcastReceiver() { // 窗口覆盖 uiMode 时，仍接收不依赖该窗口的系统事件。
+        @Override public void onReceive(Context context, Intent intent) { // 无线程参数注册，系统在主线程交付。
+            if (Intent.ACTION_CONFIGURATION_CHANGED.equals(intent.getAction()) && isAttachedToWindow()) syncAppearance(); // 已卸载的页面不再响应排队事件。
+        }
+    };
     private List<ChatTimeline.Row> rows = Collections.emptyList(); // 初始没有任何虚构消息。
     private ZoneId zone = ZoneId.systemDefault(); // 时间线首次发布前使用本地时区。
-    private Appearance style = Appearance.current(); // 读模块内存配置，不访问布局资源。
+    private Appearance style; // 首次应用时冻结模块配置，气泡圆角和时间沿用这同一份快照。
+    private ClientTheme theme; // 首次构造完成前设置，配置未变时复用。
     private ChatWallpaper appliedWallpaper; // 记录已装到本页的模式；首次为 null，保证构造时安装背景。
     private boolean wallpaperDark; // 记录当前背景对应的明暗状态，用于判断是否需要替换。
-    private boolean dark, canSend; // 区分本轮主题和桥授予的发送能力。
+    private boolean canSend; // 发送能力仅来自真实会话快照，与显示主题无关。
     private boolean readOnly; // 只允许由本页的创建方永久开启，不随快照变化。
     private String submitted; // 只跟踪最近一次用户实际提交的原文。
 
     StandaloneChatView(Context context, Actions actions) { // 入口只需上下文和会话动作。
-        super(new ContextThemeWrapper(context, android.R.style.Theme_Material_Light_NoActionBar)); // 使用系统基础样式创建独立树。
+        super(widgetContext(context)); // 新建系统控件主题，不复制宿主的 Theme。
         this.actions = Objects.requireNonNull(actions); // 不允许缺少真实回调时假装可用。
+        if (Build.VERSION.SDK_INT >= 29) setForceDarkAllowed(false); // 自绘配色不交给 Android 再次反转。
         setClickable(true); // 空白处也由本页接收触摸，避免触发背后的界面。
         setSaveFromParentEnabled(false); // 不将消息与输入框状态写入外部页面的层级状态。
         setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS); // 不把聊天内容交给自动填充服务。
         setLayoutDirection(LAYOUT_DIRECTION_LTR); // 固定接收在左、发送在右，正文仍按内容判断文字方向。
         LinearLayout page = column(); // 自上而下分配标题、状态、列表和输入区。
         addView(page, new FrameLayout.LayoutParams(FULL, FULL)); // 让自有背景和内容覆盖整个挂载区域。
-        header = bar(); // 构建轻量的经典蓝色标题栏。
+        header = bar(); // 标题栏的具体前景和底色在首帧统一设置。
         page.addView(header, FULL, dp(56)); // 固定导航高度，消息区获得剩余空间。
-        header.addView(action("返回", this::leave), dp(64), FULL); // 无消息或失败时也始终能返回。
+        back = action("返回", this::leave); // 无消息或失败时也始终能返回。
+        header.addView(back, dp(64), FULL); // 保持原有返回按钮占位。
         title = label(18); // 标题使用较大的字号。
         title.setTypeface(Typeface.DEFAULT_BOLD); // 让会话名与两侧动作区分开。
-        title.setTextColor(Color.WHITE); // 浅色与深色标题栏都使用白色文字。
         title.setGravity(Gravity.CENTER_VERTICAL); // 会话名在栏内垂直居中。
         singleLine(title); // 超长名称只省略尾部，不挤出刷新按钮。
         header.addView(title, new LinearLayout.LayoutParams(0, FULL, 1f)); // 把两个按钮之间的宽度分给会话名。
-        header.addView(action("刷新", actions::refresh), dp(64), FULL); // 刷新只发通知，不改动本页草稿。
+        refresh = action("刷新", actions::refresh); // 只有明确点击才请求刷新聊天，不改动本页草稿。
+        header.addView(refresh, dp(64), FULL); // 保持原有刷新按钮占位。
         status = label(14); // 页面状态不作为会话消息插入。
         status.setGravity(Gravity.CENTER); // 无记录时居中，已有记录时位于顶部。
         status.setPadding(dp(16), dp(10), dp(16), dp(10)); // 边缘留出状态文字的阅读空间。
@@ -166,7 +179,6 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         TextView button = label(15); // 统一各按钮字号。
         singleLine(button); // 大字号下不让操作栏换行。
         button.setGravity(Gravity.CENTER); // 整个分配区域可点击。
-        button.setTextColor(Color.WHITE); // 默认匹配标题栏，发送键由主题覆盖。
         button.setText(name); // 显式文字同时供辅助功能朗读。
         button.setFocusable(true); // 支持键盘焦点导航。
         button.setOnClickListener(view -> run.run()); // 不在创建或状态刷新时执行动作。
@@ -303,50 +315,81 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         messages.setSelectionFromTop(anchor, offset); // 恢复上翻位置而非强制跳到底部。
     }
 
-    private void applyTheme() { // 用模块外观、壁纸和与设置相同的昼夜信号统一绘制本页。
-        style = Appearance.current(); // 同一轮绑定共享同一份不可变外观配置。
-        boolean followsNight = style.theme == 0 && HostPalette.night(getContext()); // 只在跟随模式询问宿主昼夜，不读宿主控件或配色。
-        dark = style.theme == 2 || followsNight; // 固定深色始终用深色；两个固定日间主题不随宿主改变。
-        applyWallpaper(); // 构造即安装已保存的背景，加载和故障也不显示宿主底图。
-        header.setBackgroundColor(dark ? 0xFF242F3D : 0xFF517DA2); // 经典蓝色导航栏与深蓝模式分别着色。
-        composer.setBackgroundColor(dark ? 0xFF242F3D : Color.WHITE); // 编辑区域与消息背景分隔。
-        readOnlyNotice.setBackgroundColor(dark ? 0xFF242F3D : Color.WHITE); // 只读栏与普通输入栏沿用同一套明暗底色。
-        readOnlyNotice.setTextColor(dark ? 0xFFBCD5EA : 0xFF345369); // 浅色、深色主题都能清晰辨认只读提示。
-        status.setTextColor(dark ? 0xFFBCD5EA : 0xFF345369); // 保持提示在两种背景下可辨认。
-        draft.setTextColor(dark ? Color.WHITE : 0xFF17212B); // 输入文字跟随主题。
-        draft.setHintTextColor(dark ? 0xFF9BAEC0 : 0xFF657B8B); // 提示色弱于实际输入。
-        send.setTextColor(dark ? 0xFF7BC6F7 : 0xFF2174A8); // 发送动作使用高对比强调色。
+    private static Context widgetContext(Context context) { // 保留窗口的显示密度和系统服务，但彻底隔离其控件主题。
+        Resources.Theme widgets = context.getResources().newTheme(); // 从空 Theme 开始，不读取传入 Context 的 Theme。
+        widgets.applyStyle(android.R.style.Theme_Material_Light_NoActionBar, true); // 用 Android 公共基础样式创建控件，实际颜色由 TOT 接管。
+        return new ContextThemeWrapper(context, widgets); // 传递已构建的 Theme，避免按样式编号包装时合并基础主题。
     }
 
-    private void applyWallpaper() { // 绘图前读取模块快照，同一配置保留现有背景对象。
-        ChatWallpaper next = ChatWallpaperStore.current(getContext()); // 从宿主私有配置初始化，之后使用进程快照。
-        if (next == appliedWallpaper && dark == wallpaperDark) return; // 渲染新消息时不重复创建底图或扰动布局。
-        setBackground(ChatWallpaperDrawable.create(getContext(), next, dark)); // 与设置预览共用同一不透明绘制实现。
+    private static boolean systemDark() { // 读取 Android 全局配置，不拿窗口或应用覆盖的 uiMode 当系统设置。
+        int uiMode = Resources.getSystem().getConfiguration().uiMode; // 每个配置事件使用当时的系统快照，不缓存宿主信号。
+        return (uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES; // 只认明确的夜间位，其余按日间。
+    }
+
+    private boolean applyTheme() { // 同步模块外观和壁纸，并返回是否需要重新给现有气泡着色。
+        Appearance next = Appearance.current(); // 与设置共享内存快照，不依赖 TIM 颜色或控件树。
+        boolean night = next.theme == 0 && systemDark(); // 固定档位不读取当前系统昼夜。
+        boolean same = next == style && (next.theme != 0 || theme.dark == night); // 配置和有效明暗相同就不重新着色。
+        if (!same) { // 首帧必然解析；应用切换也更新气泡覆盖、圆角和时钟的快照。
+            style = next; // 固定实际用于气泡的外观设置。
+            theme = ClientTheme.resolve(next, night); // 用同一结果为窗口内容和气泡取色。
+        }
+        applyWallpaper(); // 壁纸可独立保存，外观未变时也要检查模式是否改变。
+        if (same) return false; // 只有壁纸变更时不动列表或其他控件。
+        header.setBackgroundColor(theme.header); // 标题栏单独使用此预设的 actionBarDefault。
+        back.setTextColor(theme.text); // 返回、标题和刷新使用该栏对应的主字色。
+        title.setTextColor(theme.text); // 日间白栏用深字，深色栏用白字。
+        refresh.setTextColor(theme.text); // 刷新按钮随标题换色，不改变它的动作。
+        composer.setBackgroundColor(theme.inputSurface); // 编辑区域与消息背景分隔。
+        readOnlyNotice.setBackgroundColor(theme.inputSurface); // 只读栏继承模块输入区底色，不使用右侧发送控件。
+        readOnlyNotice.setTextColor(theme.text); // 在两种底色上用清晰的主字色说明只读能力。
+        status.setTextColor(theme.text); // 状态直接盖在壁纸上，使用主字色而非半透明次要色。
+        draft.setTextColor(theme.inputText); // 只更新正文色，不替换编辑器或已有草稿。
+        draft.setHintTextColor(theme.inputHint); // 占位文字保留官方预设的底色对比。
+        send.setTextColor(theme.accent); // 用文字强调色呈现发送入口，不改变可用性。
+        return true; // 调用者可仅给已挂载的行补调色。
+    }
+
+    private void applyWallpaper() { // 同一壁纸配置和明暗保留现有 Drawable。
+        ChatWallpaper next = ChatWallpaperStore.current(getContext()); // 沿用模块原有壁纸存储及进程快照，不借用 TIM 壁纸设置。
+        if (next == appliedWallpaper && theme.dark == wallpaperDark) return; // 渲染新消息时不重复创建底图或扰动布局。
+        setBackground(ChatWallpaperDrawable.create(getContext(), next, theme.dark)); // 维持原壁纸工厂、模式及各选项的不透明绘制。
         appliedWallpaper = next; // 仅在实际替换后登记已应用的模式。
-        wallpaperDark = dark; // 主题明暗变化会触发重新绘制，即使壁纸选项未变。
+        wallpaperDark = theme.dark; // 明暗变更后改用该壁纸原有的浅色或深色版本。
+    }
+
+    private void syncAppearance() { // 生命周期事件只更新显示，不请求或替换会话数据。
+        Appearance previous = style; // 保留原几何和时间选项以区分是否需要完整重绑。
+        if (!applyTheme()) return; // 同一系统变化的多个回调只着色一次。
+        if (previous != null && (previous.radius != style.radius || previous.clock != style.clock)) { // 圆角或时间显示变更才让适配器重绑布局。
+            adapter.notifyDataSetChanged(); // 重绑现有行，不更新数据、不调用刷新动作。
+        }
+        for (int i = 0; i < messages.getChildCount(); i++) { // 只遍历当前挂载子项，回收池内的行在下次绑定时会使用新主题。
+            if (messages.getChildAt(i) instanceof Line line) line.applyColors(); // 纯换色不通知数据集，避免干预滚动位置或输入焦点。
+        }
     }
 
     @Override public void onWindowFocusChanged(boolean focused) { // 从设置返回时同步外观和背景，无需重查消息。
         super.onWindowFocusChanged(focused); // 保留系统对 View 焦点的处理。
-        if (!focused) return; // 暂时离开窗口时不改当前显示内容。
-        Appearance previous = style; // 保留上轮外观引用，以发现独立于昼夜的气泡设置变更。
-        boolean wasDark = dark; // 记录当前明暗，供宿主不重建窗口的换肤路径比较。
-        applyTheme(); // 背景变化会更新 Drawable，未变化的 Drawable 仍复用。
-        if (previous != style || wasDark != dark) adapter.notifyDataSetChanged(); // 只有其他外观变了才重绑气泡，单独换背景不动列表。
+        if (focused) syncAppearance(); // 只在回到前台时读取模块的最新外观。
     }
 
-    @Override protected void onConfigurationChanged(Configuration config) { // 支持页面未重建时直接切换明暗。
-        super.onConfigurationChanged(config); // 交给系统更新视图配置。
-        applyTheme(); // 同步更新本页各栏颜色。
-        adapter.notifyDataSetChanged(); // 重绑可见气泡的底色与文字。
+    @Override protected void onConfigurationChanged(Configuration config) { // 窗口未重建时也处理配置变化。
+        super.onConfigurationChanged(config); // 保留 Android 的视图配置分发。
+        syncAppearance(); // 重新读取全局夜间位，不使用可能被窗口重写的回调参数。
     }
 
-    @Override protected void onAttachedToWindow() { // 只在本页挂载期间关注窗口遮挡。
+    @Override protected void onAttachedToWindow() { // 仅在页面挂载期间监听系统配置和窗口遮挡。
         super.onAttachedToWindow(); // 先完成系统窗口关联。
+        IntentFilter filter = new IntentFilter(Intent.ACTION_CONFIGURATION_CHANGED); // 只注册系统保护的配置变化广播。
+        if (Build.VERSION.SDK_INT >= 33) getContext().registerReceiver(systemConfig, filter, Context.RECEIVER_NOT_EXPORTED); // 新版 Android 只接受系统发送的该事件，不暴露接收器。
+        else getContext().registerReceiver(systemConfig, filter); // 旧版使用兼容重载，广播仍受系统保护。
         getViewTreeObserver().addOnGlobalLayoutListener(fitWindow); // 同时覆盖键盘弹出、收起和分屏变化。
+        syncAppearance(); // 补取构造到挂载之间可能变化的明暗或外观。
     }
 
     @Override protected void onDetachedFromWindow() { // 保证窗口不持有已退出会话的监听器。
+        getContext().unregisterReceiver(systemConfig); // 与当前这一次挂载成对解除，不保留已退出的页面。
         getViewTreeObserver().removeOnGlobalLayoutListener(fitWindow); // 与挂载时的注册成对解除。
         super.onDetachedFromWindow(); // 继续正常回收整页视图。
     }
@@ -407,12 +450,12 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
             addView(bubble, place); // 将气泡直接挂载于自有行容器。
         }
 
+        private boolean outgoing; // 只记住本次绑定的收发方向，换色不重新读取消息或推测位置。
+
         void bind(ChatTimeline.Row row) { // 同一个回收行可以从接收组首变成发送组尾。
             ChatState.Message item = row.message(); // 获取本条真实消息。
             boolean out = item.outgoing(); // 不通过坐标、控件 ID 或昵称猜测收发方向。
-            int fill = style.fill(out, dark); // 应用模块官方主题色或用户的单侧覆盖。
-            boolean light = Color.luminance(fill) > 0.179f; // 对自定义背景选择对比度更高的黑白正文。
-            int ink = light ? Color.BLACK : Color.WHITE; // 每次重绑都重置正文颜色。
+            outgoing = out; // 复用当前行时先替换颜色所需的方向，不保留消息对象。
             setPadding(dp(10), dp(row.joinPrevious() ? 1 : 6), dp(10), dp(1)); // 同组缩小纵向间隔，新组重新留白。
             place.gravity = out ? Gravity.RIGHT : Gravity.LEFT; // 发送固定靠右，接收固定靠左。
             place.setMargins(out ? dp(44) : 0, 0, out ? 0 : dp(44), 0); // 长文本在另一侧留出方向识别空间。
@@ -423,26 +466,34 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
             float leftTop = out ? r : upper, rightTop = out ? upper : r; // 上角按收发方向镜像。
             float leftBottom = out ? r : lower, rightBottom = out ? lower : r; // 下角按收发方向镜像。
             shape.setCornerRadii(new float[]{leftTop, leftTop, rightTop, rightTop, rightBottom, rightBottom, leftBottom, leftBottom}); // 按系统规定的顺时针顺序成对传入半径。
-            shape.setColor(fill); // 独立气泡使用本行真实方向的颜色。
             boolean named = !out && row.showSender() && !TextUtils.isEmpty(item.senderName()); // 只在时间线认可且有真实名称的接收组首显示昵称。
             sender.setText(named ? item.senderName() : null); // 隐藏时顺带清除上一条昵称。
             sender.setVisibility(named ? VISIBLE : GONE); // 私聊、发送侧和连续消息不占昵称空间。
-            sender.setTextColor(light ? 0xFF26729F : 0xFF8BD1FF); // 昵称根据本行实际底色选择强调色。
             boolean textKind = item.kind() == ChatState.Kind.TEXT; // 只有数据契约明确标为文字才允许读取正文。
             String text = textKind ? item.body() : null; // 未支持类型的正文不读取，也不拼入界面提示。
             boolean hasBody = hasMessageText(text); // 缺失或纯空白文本仍保留真实行，只改其展示内容。
             body.setTextSize(hasBody ? 16 : 13); // 每次重绑重设字号，较小字号将说明与普通正文区分。
-            body.setTextColor(ink); // 正文和说明均保持与实际气泡底色的对比。
             body.setText(hasBody ? text : (textKind ? "此消息无可显示的文本" : "暂不支持此消息类型")); // 只显示已分类的原文或本页固定文案，不冒充媒体内容。
             String stamp = MessageClock.format(item.seconds(), zone, style.clock); // 遵循模块时分、秒、十二小时和隐藏选项。
             clock.setText(stamp); // 无效或禁用时间清掉旧标记。
-            clock.setTextColor(MessageClock.timeColor(out, fill, ink)); // 与官方主题时间色和自定义气泡对比规则一致。
             clock.setVisibility(stamp == null ? GONE : VISIBLE); // 关闭时间后不给空标签留位。
             long seconds = item.seconds(); // 日期只接受契约规定的秒值。
             boolean dated = row.newDay(); // 日期有效性及归属由时间线判定，不转移到后一行或套用时钟的窄范围。
             day.setText(dated ? DAY.format(Instant.ofEpochSecond(seconds).atZone(zone)) : null); // 跨天时使用分组所用时区显示真实日期。
-            badge.setColor(dark ? 0xFF365067 : 0xFF678697); // 主题切换后同步更新复用日期背景。
             day.setVisibility(dated ? VISIBLE : GONE); // 普通行完全收起旧日期。
+            applyColors(); // 每次绑定都恢复当前主题的所有气泡颜色。
+        }
+
+        void applyColors() { // 可在同一行原位换色，不改消息内容、尺寸和日期归属。
+            int fill = outgoing ? theme.outgoing : theme.incoming; // 使用已解析的官方或用户指定的该侧底色。
+            boolean light = Color.luminance(fill) > 0.179f; // 根据真实底色决定自选配色用黑字还是白字。
+            boolean custom = (outgoing ? style.outgoing : style.incoming) != 0; // 只在当前方向启用覆盖时改用实测对比选择。
+            int ink = custom ? (light ? Color.BLACK : Color.WHITE) : theme.bubbleText; // 无覆盖按预设着色；自选底色保留原对比规则。
+            shape.setColor(fill); // 复用现有 Drawable，不修改圆角或重新测量气泡。
+            sender.setTextColor(light ? 0xFF26729F : 0xFF8BD1FF); // 保留模块自己的昵称色与实测底色明暗匹配方式。
+            body.setTextColor(ink); // 正文和未支持提示共用可辨认的颜色。
+            clock.setTextColor(MessageClock.timeColor(outgoing, fill, ink)); // 时间沿用官方预设匹配及自选色的对比实现。
+            badge.setColor(theme.dark ? 0xFF365067 : 0xFF678697); // 沿用原模块日期徽标颜色，不冒用官方壁纸取样色。
         }
     }
 

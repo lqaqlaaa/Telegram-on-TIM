@@ -1,0 +1,383 @@
+package io.github.lqaqlaaa.tot; // 让自有窗口直接挂载外观页并复用模块存储。
+
+import android.app.AlertDialog; // 用系统对话框承载草稿选择和放弃确认。
+import android.content.Context; // 只使用挂载方提供的窗口与应用上下文。
+import android.content.res.ColorStateList; // 为可点选的平面设置行配置触摸反馈。
+import android.content.res.Configuration; // 根据 Android 系统配置判定自动主题的昼夜。
+import android.content.res.Resources; // 从系统资源创建独立主题，不继承 TIM 主题。
+import android.graphics.drawable.ColorDrawable; // 提供不透明的行底色。
+import android.graphics.drawable.RippleDrawable; // 提供原生触摸反馈，不做模糊或折射。
+import android.os.Handler; // 将读写结果交回创建页面的主线程。
+import android.os.Looper; // 明确绑定主线程消息队列。
+import android.text.InputType; // 为六位十六进制输入关闭拼写建议。
+import android.view.ContextThemeWrapper; // 以独立平台主题创建原生控件。
+import android.view.Gravity; // 对齐标题、按钮和设置行的当前值。
+import android.view.View; // 创建分隔线并注册点击和无障碍状态。
+import android.view.Window; // 让选择窗附在当前自有页面的窗口上。
+import android.view.WindowManager; // 指定子窗口类型并处理窗口令牌失效。
+import android.widget.EditText; // 接受收发两侧独立的自定义颜色。
+import android.widget.LinearLayout; // 排列平面标题栏、分组和设置项。
+import android.widget.ScrollView; // 让小屏和大字体都能滚动到最后一项。
+import android.widget.TextView; // 使用原生文字控件显示名称、数值和结果。
+import java.util.Locale; // 固定 RGB 十六进制值的显示格式。
+import java.util.concurrent.Executor; // 将同步磁盘操作隔离在工作线程。
+import java.util.concurrent.Executors; // 让此页面发出的读写串行执行。
+import java.util.function.IntConsumer; // 只在确认选项后，把整数值交回草稿。
+
+final class ClientAppearanceView extends LinearLayout { // 页面由 TOT 自有窗口挂载，不查找或修改 TIM 控件。
+    private static final String[] THEMES = {"跟随系统", "经典日间", "深蓝", "日间蓝"}; // 顺序与 Appearance.theme 的四档一致。
+    private static final String[] CLOCKS = {"24 小时 · 时分", "24 小时 · 含秒", "12 小时 · 时分", "12 小时 · 含秒", "隐藏时间"}; // 顺序与 MessageClock 的五档一致。
+    private static final ChatWallpaper[] WALLPAPERS = ChatWallpaper.values(); // 选择时保留枚举本身，不把列表下标写进配置。
+    private static final Executor IO = Executors.newSingleThreadExecutor(task -> new Thread(task, "tot-client-appearance")); // 串行等待读盘和同步，主线程不持有配置锁。
+    private enum Field { THEME, INCOMING, OUTGOING, RADIUS, CLOCK } // 将界面可编辑项与总开关、媒体尺寸隔离。
+
+    private final Handler main = new Handler(Looper.getMainLooper()); // 后台只提交回执，不直接操作控件。
+    private final Context storage; // 保存时优先使用应用上下文，不依赖 TIM 页面或账号。
+    private final Runnable back, applied; // 前者返回上一级，后者只通知已完整读验的提交。
+    private Appearance saved, draft = Appearance.defaults(); // 初读失败时 saved 为空，不把默认值当成可覆盖的磁盘基线。
+    private ChatWallpaper savedWallpaper, wallpaper; // 按壁纸存储的独立基线判断是否有待提交的选择。
+    private boolean started, busy = true, saving; // 首次挂载才读取；保存期间拦截重复点击和页内返回。
+    private String status = "正在读取本地设置。"; // 区分读写中、草稿、失败和已读验结果。
+    private ClientTheme palette; // 每次按草稿与系统昼夜重新解析自有控件配色。
+    private ScrollView scroll; // 草稿变化后恢复原滚动位置。
+    private AlertDialog dialog; // 脱离窗口时可收起仍未确认的选择窗。
+
+    ClientAppearanceView(Context context, Runnable back, Runnable applied) { // 挂载方在主线程创建，构造时不读取磁盘。
+        super(platform(context, systemDark())); // 根视图从空白的 Android 平台主题创建，不复制 TIM 主题。
+        Context app = context.getApplicationContext(); // 取得同一应用的私有存储上下文，不读取业务状态。
+        this.storage = app != null ? app : context; // 无应用上下文时仍由存储层检查传入上下文的私有目录。
+        this.back = back; // 仅确认离开后交还自有导航。
+        this.applied = applied; // 只有本次选中的全部保存项通过读验才通知调用方。
+        setOrientation(VERTICAL); // 固定标题和状态，下方提供滚动内容。
+        render(); // 首次显示使用独立外观和读取提示，不借用旧页面作为占位。
+    }
+
+    @Override protected void onAttachedToWindow() { // 真正挂载后才发起一次初读。
+        super.onAttachedToWindow(); // 让 Android 先建立页面的窗口关系。
+        if (started) return; // 暂时脱离再挂载时保留草稿，不重复覆写。
+        started = true; // 同一实例只排队一次初始读取。
+        IO.execute(() -> { // 两类配置独立读取，其中一类失败不阻断另一类。
+            Appearance current = readAppearance(); // 只接受可信基线，以保留非外观字段。
+            ChatWallpaper background = readWallpaper(); // 从壁纸文件入口读取，保留存储定义的默认回退。
+            main.post(() -> { // 只在主线程更新页面模型和控件。
+                saved = current; // 无法确认外观时禁止写入，避免覆盖未知配置。
+                if (current != null) draft = current; // 使用实际读到的值而不是默认草稿。
+                savedWallpaper = wallpaper = background; // 两份相同代表壁纸还没有待写的修改。
+                busy = false; // 读取结束后恢复已取得可信值的选项。
+                status = (current == null ? "外观无法完整读取，已禁用外观编辑。" : "选择先留在本页，点击保存后写入。") // 外观损坏或不可用不能当作未曾保存。
+                        + (background == null ? "壁纸暂不可读取。" : ""); // 壁纸接口异常只影响壁纸项。
+                render(); // 即使暂时未挂载也更新本页模型的显示状态。
+            });
+        });
+    }
+
+    @Override protected void onDetachedFromWindow() { // 页面移除后不保留选项对话框。
+        if (dialog != null) dialog.dismiss(); // 关闭即放弃对话框中尚未确认的输入。
+        super.onDetachedFromWindow(); // 交由 Android 释放视图窗口关联。
+    }
+
+    @Override protected void onConfigurationChanged(Configuration configuration) { // 在窗口保留时也跟上 Android 的昼夜变化。
+        super.onConfigurationChanged(configuration); // 先应用系统布局和字体配置。
+        render(); // 仍用同一份草稿重新解析自有配色，不触发写入。
+    }
+
+    private static Context platform(Context window, boolean dark) { // 为视图和对话框创建不继承 TIM 主题的上下文。
+        Resources.Theme theme = Resources.getSystem().newTheme(); // 创建独立的系统主题，不查找宿主资源。
+        theme.applyStyle(dark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar, true); // 只应用 Android 自带的标准控件样式。
+        return new ContextThemeWrapper(window, theme); // 保留窗口服务，明确使用刚创建的主题。
+    }
+
+    private static boolean systemDark() { // 只取 Android 系统当前的昼夜配置。
+        return (Resources.getSystem().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES; // 屏蔽设备类型位，不向 TIM 查询夜间状态。
+    }
+
+    private void render() { // 从同一草稿重画经典平面设置，不修改任何持久化值。
+        int position = scroll == null ? 0 : scroll.getScrollY(); // 更改草稿或更新状态不把列表拉回顶部。
+        palette = ClientTheme.resolve(draft, systemDark()); // 统一使用自有窗口的配色契约。
+        removeAllViews(); // 只替换本页创建的控件。
+        setBackgroundColor(palette.page); // 整页保持不透明的平面底色。
+        LinearLayout bar = new LinearLayout(getContext()); // 创建同一行的返回、标题和保存按钮。
+        bar.setGravity(Gravity.CENTER_VERTICAL); // 按钮与标题沿同一中线排列。
+        addView(bar, -1, -2); // 固定标题栏，不跟内容一起滚动。
+        bar.addView(button("返回", !saving, this::requestBack), -2, -2); // 页内返回与宿主可调用的返回入口共用保护。
+        TextView title = text("外观", 20, palette.text); // 标题只展示当前设置页的名称。
+        bar.addView(title, new LayoutParams(0, -2, 1f)); // 标题占余量，保存键在窄屏仍可用。
+        bar.addView(button("保存", !busy && (appearanceDirty() || wallpaperDirty()), this::save), -2, -2); // 无改动或正在读写时不能提交。
+        line(this); // 以一像素分隔线标记标题栏边界。
+        TextView notice = text(status, 13, palette.secondary); // 固定显示最新读写或草稿状态。
+        notice.setPadding(dp(16), dp(8), dp(16), dp(8)); // 保留边距并允许长提示换行。
+        notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); // 让读屏能播报状态更新。
+        addView(notice, -1, -2); // 保存失败时不必滚动寻找提示。
+        ScrollView next = new ScrollView(getContext()); // 所有设置项都保留在可滚动区域内。
+        scroll = next; // 下次渲染从本次的滚动位置恢复。
+        addView(next, new LayoutParams(-1, 0, 1f)); // 让滚动区域占用固定标题下的剩余空间。
+        LinearLayout rows = new LinearLayout(getContext()); // 用原生布局纵向排列分区与项目。
+        rows.setOrientation(VERTICAL); // 不依赖宿主已有的布局或控件。
+        next.addView(rows, -1, -2); // 内容按实际高度测量，长列表可滚动。
+        boolean editable = !busy && saved != null; // 只允许从确认读到的外观基线编辑。
+        section(rows, "主题与气泡"); // 将同一外观文件中的设置排在一组。
+        row(rows, "主题", shown(THEMES[draft.theme]), editable, () -> choose("主题", THEMES, draft.theme, n -> edit(Field.THEME, n))); // 确认主题仅重画本页草稿。
+        row(rows, "接收气泡颜色", shown(colorLabel(draft.incoming)), editable, () -> colorPicker("接收气泡颜色", draft.incoming, Field.INCOMING)); // 收色可单独自定义或恢复主题色。
+        row(rows, "发送气泡颜色", shown(colorLabel(draft.outgoing)), editable, () -> colorPicker("发送气泡颜色", draft.outgoing, Field.OUTGOING)); // 发送色不会改写接收色。
+        row(rows, "气泡圆角", shown(draft.radius + " dp"), editable, this::chooseRadius); // 匹配持久化支持的零至二十四 dp。
+        row(rows, "消息时间", shown(CLOCKS[draft.clock]), editable, () -> choose("消息时间", CLOCKS, draft.clock, n -> edit(Field.CLOCK, n))); // 支持既有四种格式和隐藏档。
+        section(rows, "聊天背景"); // 将壁纸与外观设置的存储边界分开呈现。
+        row(rows, "壁纸", wallpaper == null ? "未确认" : wallpaper.label(), !busy && wallpaper != null, this::chooseWallpaper); // 当前模式来自存储或当前草稿，不读取聊天背景视图。
+        if (wallpaper != null) { // 有可显示的模式时才绘制一块实际背景，不构造聊天样本。
+            View preview = new View(getContext()); // 只预览壁纸本身，不生成消息、昵称或头像。
+            preview.setBackground(ChatWallpaperDrawable.create(getContext(), wallpaper, palette.dark)); // 与自绘聊天复用实际背景工厂。
+            rows.addView(preview, -1, dp(48)); // 固定小幅预览，不按页面尺寸分配位图。
+        }
+        if (position > 0) next.post(() -> next.scrollTo(0, position)); // 等待测量后恢复位置，由 Android 限制到实际范围。
+    }
+
+    private int dp(int value) { // 只使用 Android 提供的显示密度换算布局尺寸。
+        return Math.round(value * getResources().getDisplayMetrics().density); // 保持当前窗口的 dp 比例，不查询 TIM 资源项。
+    }
+
+    private TextView text(String value, int size, int ink) { // 用明确字号和颜色创建普通文字。
+        TextView view = new TextView(getContext()); // 从独立系统主题创建。
+        view.setText(value); // 不通过宿主字符串资源取文案。
+        view.setTextSize(size); // 采用 sp，随系统字体缩放。
+        view.setTextColor(ink); // 前景色只用 ClientTheme 的解析值。
+        view.setGravity(Gravity.CENTER_VERTICAL); // 行内文字随行高垂直居中。
+        return view; // 将完成的文字控件交给调用者排版。
+    }
+
+    private TextView button(String name, boolean enabled, Runnable press) { // 创建可被读屏和键盘操作的平面文字动作。
+        TextView button = text(name, 16, enabled ? palette.accent : palette.secondary); // 禁用状态不使用强调色。
+        button.setMinHeight(dp(48)); // 保留最小触摸高度。
+        button.setPadding(dp(16), dp(6), dp(16), dp(6)); // 避免大字体紧贴标题边缘。
+        bind(button, palette.page, enabled, press); // 提供贴合平面栏的原生触摸反馈。
+        return button; // 由标题栏决定按钮宽度。
+    }
+
+    private void bind(View view, int fill, boolean enabled, Runnable press) { // 统一设置行与动作按钮的点击状态。
+        ColorStateList ripple = ColorStateList.valueOf(0x26000000 | (palette.accent & 0x00FFFFFF)); // 从强调色生成低透明度反馈。
+        view.setBackground(new RippleDrawable(ripple, new ColorDrawable(fill), null)); // 底层为实色，反馈不读取后方内容。
+        view.setEnabled(enabled); // 让辅助服务也能识别禁用状态。
+        if (enabled) view.setOnClickListener(ignored -> press.run()); // 禁用时不注册可排队的点击。
+        view.setFocusable(enabled); // 键盘焦点跳过目前不可操作的项目。
+    }
+
+    private void section(LinearLayout parent, String name) { // 创建页面底色上的分区标题。
+        TextView header = text(name, 14, palette.accent); // 经典强调色区分设置组。
+        header.setPadding(dp(16), dp(14), dp(16), dp(8)); // 以留白而不是卡片阴影区分组距。
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) header.setAccessibilityHeading(true); // Android 9 起允许读屏按标题跳转，Android 8 继续显示普通标题。
+        parent.addView(header, -1, -2); // 区标题在列表内随组滚动。
+    }
+
+    private void row(LinearLayout parent, String name, String value, boolean enabled, Runnable press) { // 显示项名和当前值，整行可点击。
+        LinearLayout item = new LinearLayout(getContext()); // 使用两段能换行的系统文字排版。
+        item.setGravity(Gravity.CENTER_VERTICAL); // 允许文字换行时仍垂直居中。
+        bind(item, palette.surface, enabled, press); // 设置存储未就绪时不会开启编辑弹窗。
+        item.setMinHeight(dp(48)); // 确保窄行仍有足够点击面积。
+        item.setPadding(dp(16), dp(8), dp(16), dp(8)); // 让文字与行边缘保持距离。
+        item.addView(text(name, 16, palette.text), new LayoutParams(0, -2, 1f)); // 名称与数值各留可换行的空间。
+        TextView detail = text(value, 14, palette.secondary); // 次级字体展示模式、颜色或状态。
+        detail.setGravity(Gravity.END | Gravity.CENTER_VERTICAL); // 数值靠末端，兼容从右向左的布局方向。
+        detail.setPaddingRelative(dp(8), 0, 0, 0); // 换行或窄屏时仍与名称留缝。
+        item.addView(detail, new LayoutParams(0, -2, 1f)); // 避免超长数值把左侧文字挤没。
+        parent.addView(item, -1, -2); // 设置行铺满宽度而不固定内容高度。
+        line(parent); // 用细线分隔，不附加阴影或玻璃材质。
+    }
+
+    private void line(LinearLayout parent) { // 绘制一物理像素的平面分割线。
+        View divider = new View(getContext()); // 分隔线不承载动作或可读数据。
+        divider.setBackgroundColor(palette.divider); // 深浅都沿用实际 ClientTheme 颜色。
+        parent.addView(divider, -1, 1); // 保持细线，不随显示密度变成粗边框。
+    }
+
+    private String shown(String value) { // 避免读取失败时把默认草稿展示成已存数据。
+        return saved == null ? "未确认" : value; // 只有可信基线才显示当前外观值。
+    }
+
+    private static String colorLabel(int color) { // 将存储色值显示为用户可抄录的六位 RGB。
+        return color == 0 ? "使用主题色" : String.format(Locale.ROOT, "#%06X", color & 0xFFFFFF); // 透明零是跟随主题，不与不透明黑色混淆。
+    }
+
+    private void chooseRadius() { // 直接展示存储允许的所有圆角档位。
+        String[] values = new String[25]; // 包含 0 dp 直角以及 24 dp 最大值。
+        for (int n = 0; n < values.length; n++) values[n] = n + " dp"; // 列表位置与实际 dp 完全一致。
+        choose("气泡圆角", values, draft.radius, n -> edit(Field.RADIUS, n)); // 只在按下确认后更新草稿。
+    }
+
+    private void chooseWallpaper() { // 把既有壁纸模式映射到界面，不添加无法保存的假选项。
+        String[] labels = new String[WALLPAPERS.length]; // 枚举变化后显示范围随存储契约更新。
+        int selected = 0; // 查找当前枚举所在位置，仅用于对话框选中态。
+        for (int n = 0; n < labels.length; n++) { // 使用枚举文案和对象，不假定持久化编号连续。
+            labels[n] = WALLPAPERS[n].label(); // 对话框显示各模式的中文名称。
+            if (WALLPAPERS[n] == wallpaper) selected = n; // 初始勾选真实的当前模式。
+        }
+        choose("聊天壁纸", labels, selected, n -> { // 确认只替换本页壁纸草稿。
+            wallpaper = WALLPAPERS[n]; // 从选择位置恢复实际枚举对象。
+            edited(); // 重画预览，但不碰壁纸文件。
+        });
+    }
+
+    private void choose(String name, String[] labels, int selected, IntConsumer accept) { // 让弹窗取消和页面保存有独立语义。
+        int[] choice = {selected}; // 对话框先暂存选中位置，不修改页面草稿。
+        show(new AlertDialog.Builder(platform(getContext(), palette.dark)).setTitle(name) // 以 Android 平台主题创建单选弹窗。
+                .setSingleChoiceItems(labels, selected, (window, which) -> choice[0] = which) // 点选只更新对话框的暂存值。
+                .setNegativeButton("取消", null) // 取消不触发任何草稿修改。
+                .setPositiveButton("确认", (window, which) -> accept.accept(choice[0])) // 确认选择才交给草稿，不写盘。
+                .create()); // 将已配置的选择窗挂在本页所属窗口。
+    }
+
+    private void colorPicker(String name, int color, Field field) { // 编辑不透明 RGB；空白不是误触即可提交的值。
+        Context ui = platform(getContext(), palette.dark); // 让输入框和弹窗使用同一独立深浅主题。
+        EditText input = new EditText(ui); // 只在本次弹窗中保存输入中的原文。
+        input.setSingleLine(true); // 颜色值固定为一行。
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS); // 接受十六进制字母，不触发拼写建议。
+        input.setHint("例如 #EFFFDE"); // 空输入时提示实际支持的格式。
+        if (color != 0) input.setText(colorLabel(color)); // 回填显式颜色，主题色仍单独处理。
+        LinearLayout box = new LinearLayout(ui); // 为输入框提供弹窗内边距。
+        box.setPadding(dp(20), 0, dp(20), 0); // 不让输入框紧贴对话框两侧。
+        box.addView(input, -1, -2); // 使输入框在可用宽度内单行显示。
+        AlertDialog picker = new AlertDialog.Builder(ui).setTitle(name).setView(box) // 原生输入弹窗不借用宿主视图。
+                .setNegativeButton("取消", null) // 取消不改变当前颜色。
+                .setNeutralButton("使用主题色", (window, which) -> edit(field, 0)) // 零是用户明确选择的主题色哨兵。
+                .setPositiveButton("确认", null).create(); // 显示后接管确认，避免格式错误时关闭输入框。
+        if (!show(picker)) return; // 窗口失效时不继续绑定或提交。
+        picker.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(ignored -> { // 在关闭前验证六位十六进制颜色。
+            String raw = input.getText().toString().trim(); // 接受粘贴值两端的空白。
+            String rgb = raw.startsWith("#") ? raw.substring(1) : raw; // 允许省略井号，但不允许多余的透明通道。
+            if (!rgb.matches("[0-9a-fA-F]{6}")) { // 拒绝空值、无效字符和长度错误。
+                input.setError("请输入六位十六进制颜色"); // 保留原输入供用户纠正。
+                return; // 格式错误不关闭弹窗，也不改变草稿。
+            }
+            picker.dismiss(); // 仅在输入通过校验后退出弹窗。
+            edit(field, 0xFF000000 | Integer.parseInt(rgb, 16)); // 加入不透明通道，黑色仍是有效自选颜色。
+        });
+    }
+
+    private boolean show(AlertDialog next) { // 只在本页已挂载的自有窗口上显示子对话框。
+        Window window = next.getWindow(); // 取得待显示的独立对话框窗口。
+        if (window == null || !isAttachedToWindow() || getWindowToken() == null) return false; // 没有令牌时不向系统挂载。
+        if (dialog != null) dialog.dismiss(); // 一个页面只保留一个选择窗。
+        WindowManager.LayoutParams attributes = window.getAttributes(); // 为弹窗指定当前页的窗口关系。
+        attributes.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG; // 使用普通应用子窗口，不需要新增权限。
+        attributes.token = getWindowToken(); // 显式绑定 TOT 页所在窗口，不依赖 TIM 页面令牌。
+        window.setAttributes(attributes); // 在显示前提交子窗口参数。
+        dialog = next; // 记录本页拥有的当前弹窗。
+        next.setOnDismissListener(ignored -> { if (dialog == next) dialog = null; }); // 只清除关闭的那个弹窗引用。
+        try { // 页面或显示器可能在取得令牌后失效。
+            next.show(); // 仅此时将原生对话框挂到所属窗口。
+            return true; // 成功显示后才允许调用方绑定实际按钮。
+        } catch (WindowManager.BadTokenException | WindowManager.InvalidDisplayException unavailable) { // 窗口不可用不应导致草稿丢失或宿主退出。
+            dialog = null; // 不再持有未成功显示的对话框。
+            status = "窗口暂不可用，未提交修改。"; // 明确这次弹窗动作没有提交。
+            render(); // 在本页保留现有草稿和提示。
+            return false; // 让调用方跳过尚未创建的按钮。
+        }
+    }
+
+    private void edit(Field field, int value) { // 仅替换被确认的草稿值，保留其他配置字段。
+        draft = new Appearance(draft.enabled, // 总开关不在本页编辑。
+                field == Field.THEME ? value : draft.theme, // 只在选了主题时切换主题。
+                field == Field.INCOMING ? value : draft.incoming, // 接收色不受另一侧影响。
+                field == Field.OUTGOING ? value : draft.outgoing, // 发送色单独保留。
+                field == Field.RADIUS ? value : draft.radius, // 由 Appearance 再应用圆角范围校验。
+                field == Field.CLOCK ? value : draft.clock, // 时间格式与隐藏档使用既有整数协议。
+                draft.size); // 媒体尺寸不在本页编辑。
+        edited(); // 重画实际草稿效果并提示尚未保存。
+    }
+
+    private void edited() { // 确认选择不等于保存，恢复原值也不产生待写入操作。
+        status = appearanceDirty() || wallpaperDirty() ? "修改尚未保存。" : "没有待保存的修改。"; // 以值的差异决定提示。
+        render(); // 只更新本页；不向调用方发送已应用通知。
+    }
+
+    private boolean appearanceDirty() { // 只比较本页能改的五项外观字段。
+        return saved != null && (draft.theme != saved.theme || draft.incoming != saved.incoming || draft.outgoing != saved.outgoing // 主题或任一侧颜色改变需要保存。
+                || draft.radius != saved.radius || draft.clock != saved.clock); // 圆角与时间改变同样需要保存。
+    }
+
+    private boolean wallpaperDirty() { // 背景独立判断，不迫使外观文件重写。
+        return savedWallpaper != null && wallpaper != savedWallpaper; // 回到初读值等于没有新修改。
+    }
+
+    void requestBack() { // 工具栏和挂载方的系统返回可共用此入口。
+        if (saving || !isAttachedToWindow()) return; // 已开始的提交不能伪装成可取消，已离开时不再次导航。
+        if (!appearanceDirty() && !wallpaperDirty()) { // 没有草稿时直接交还导航。
+            back.run(); // 由自有窗口处理返回，不触发宿主原生设置入口。
+            return; // 不再创建无意义的确认对话框。
+        }
+        show(new AlertDialog.Builder(platform(getContext(), palette.dark)).setTitle("放弃未保存的修改？") // 有草稿时先确认是否离开。
+                .setNegativeButton("继续编辑", null) // 取消返回时所有草稿保持原样。
+                .setPositiveButton("放弃并返回", (window, which) -> back.run()).create()); // 不写文件，返回后重开将重新读取真实配置。
+    }
+
+    private static Appearance readAppearance() { // 工作线程调用；无法确认的记录不用于全量写回。
+        try { // 存储不可用时仍保留可独立操作的壁纸区。
+            AppearanceStore.Result result = Appearance.disk(); // 重开实际配置，允许现有存储识别旧版记录。
+            return switch (result.status) { // 只接受可用的完整配置或明确的新装默认值。
+                case FILE, LEGACY, MISSING -> result.value; // 完整文件、完整旧模块设置或确认没有配置。
+                default -> null; // 损坏、部分有效或不可读时禁止覆盖未知字段。
+            };
+        } catch (RuntimeException | LinkageError failure) { // 读取异常不阻碍界面获得结束状态。
+            return null; // 明确未获得可信配置。
+        }
+    }
+
+    private ChatWallpaper readWallpaper() { // 工作线程重新打开壁纸文件，不使用进程缓存冒充读盘。
+        try { // 正常缺失或坏记录按存储约定显示跟随主题。
+            return ChatWallpaperStore.load(storage); // 复用存储的冷读与显示回退规则。
+        } catch (RuntimeException | LinkageError failure) { // 存储接口异常不能显示为已读取。
+            return null; // 仅这一项暂不可编辑。
+        }
+    }
+
+    private static Appearance writeAppearance(Appearance base, Appearance edited) { // 合并并保存用户实际修改的字段。
+        try { // 异常时保留草稿，不冒充持久化完成。
+            synchronized (Appearance.class) { // 排除本进程其他 Appearance 保存插入重读与写入之间。
+                Appearance latest = readAppearance(); // 以最新的磁盘快照保留非本次编辑字段。
+                if (latest == null) return null; // 不能确认最新值时不写入默认回退。
+                Appearance merged = new Appearance(latest.enabled, // 保留最近的总开关。
+                        edited.theme != base.theme ? edited.theme : latest.theme, // 只覆盖本页确实改变的主题。
+                        edited.incoming != base.incoming ? edited.incoming : latest.incoming, // 保留未编辑的接收色。
+                        edited.outgoing != base.outgoing ? edited.outgoing : latest.outgoing, // 保留未编辑的发送色。
+                        edited.radius != base.radius ? edited.radius : latest.radius, // 保留未编辑的圆角值。
+                        edited.clock != base.clock ? edited.clock : latest.clock, // 保留未编辑的时间档。
+                        latest.size); // 媒体尺寸始终取最近配置。
+                AppearanceStore.Result result = merged.save(); // 由现有存储原子替换并重新打开文件逐项核对。
+                return result.verified() ? result.value : null; // 只回填从磁盘复核通过的快照。
+            }
+        } catch (RuntimeException | LinkageError failure) { // 回执异常时不宣称文件未改动或已回滚。
+            return null; // 告知主线程结果未能确认。
+        }
+    }
+
+    private boolean writeWallpaper(ChatWallpaper requested) { // 壁纸走自己独立的落盘与读验，不触碰 Appearance。
+        try { // 保存失败时允许保留本页选择稍后重试。
+            return ChatWallpaperStore.save(storage, requested); // 该入口严格回读正式记录，默认回退值不能通过验收。
+        } catch (RuntimeException | LinkageError failure) { // 异常不应将草稿当成进程已应用值。
+            return false; // 交给界面显示未能确认。
+        }
+    }
+
+    private void save() { // 主线程冻结草稿，工作线程只接受不可变的提交值。
+        boolean appearance = appearanceDirty(); // 只有本页发生真实差异才提交外观文件。
+        ChatWallpaper background = wallpaperDirty() ? wallpaper : null; // 未改壁纸时绝不写它的文件。
+        if (busy || (!appearance && background == null)) return; // 禁止连点提交，也不写无变化的设置。
+        Appearance base = saved, edited = draft; // 为后台合并保留本次编辑的起点和请求值。
+        busy = saving = true; // 读验期间禁止编辑和页内返回，避免丢失本次回执。
+        status = "正在写入并回读核对。"; // 直到两类结果回来才显示成功或失败。
+        render(); // 立刻刷新本页控件，不等待磁盘同步。
+        IO.execute(() -> { // 分别调用两份真实的本地存储。
+            Appearance confirmed = appearance ? writeAppearance(base, edited) : null; // 只有已独立读验的结果才带回基线。
+            boolean wallpaperOk = background != null && writeWallpaper(background); // 外观失败不掩盖独立的壁纸结果。
+            main.post(() -> complete(appearance, confirmed, background, wallpaperOk)); // 主线程统一处理实际回执。
+        });
+    }
+
+    private void complete(boolean appearance, Appearance confirmed, ChatWallpaper background, boolean wallpaperOk) { // 独立呈现两份文件的提交结果。
+        if (confirmed != null) saved = draft = confirmed; // 外观已核对则更新基线，包括合并进来的其他最新值。
+        if (wallpaperOk) savedWallpaper = wallpaper = background; // 仅壁纸确实保存时清除其草稿差异。
+        busy = saving = false; // 失败部分保留草稿，重试只写剩余改动。
+        status = (appearance ? (confirmed != null ? "外观已保存并回读。" : "外观保存未能确认，草稿已保留。") : "") // 明确外观是否通过正式文件核对。
+                + (background != null ? (wallpaperOk ? "壁纸已保存并回读。" : "壁纸保存未能确认，草稿已保留。") : ""); // 明确壁纸结果，不掩盖部分成功。
+        render(); // 先展示可信回执，再交还应用通知。
+        if (isAttachedToWindow() && (!appearance || confirmed != null) && (background == null || wallpaperOk)) applied.run(); // 本次所有待写项确认且页面仍有效时才通知挂载方。
+    }
+}
