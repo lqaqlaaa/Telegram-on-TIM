@@ -3,17 +3,19 @@ package io.github.lqaqlaaa.tot; // 尺寸接管仅供同包的行绑定使用。
 import android.graphics.drawable.Drawable; // 仅临时查询图片固有宽高，不留存对象或读取像素。
 import android.os.Handler; // 实际绘制结束后再解除窗口放行保护，不在绘制回调中改监听列表。
 import android.os.Looper; // 限定安装入口在界面线程。
+import android.os.Message; // 使用公开的异步消息在本轮遍历后关闭共享，避免被界面同步屏障延迟。
 import android.view.View; // 观察挂窗和实际布局，在离窗时撤销待执行动作。
 import android.view.ViewGroup; // 识别容器和原始布局参数，保留宿主外距。
 import android.view.ViewTreeObserver; // 只在单图挂窗且待核对尺寸时登记一次预绘制。
 import android.widget.ImageView; // 图片与行动画均使用等比居中，不更换内容。
 import android.widget.LinearLayout; // 单表情以绘制层外距补偿等比变换后的实占尺寸。
 import android.widget.RelativeLayout; // 复制图片的原始定位规则，保留进度层和按钮锚点。
+import java.lang.ref.WeakReference; // 等待窗口实绘时只弱持有根视图，不延长聊天页生命周期。
 import java.util.ArrayList; // 只跟踪绘制面到本行之间的短路径，不扫描其他分支。
 import java.util.WeakHashMap; // 仅弱标记尚未真正出画的窗口，不保留图片、消息或行。
 
 final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener { // 每次绑定独立核对首帧，撤销逻辑仍由本行持有。
-    private static final WeakHashMap<ViewTreeObserver, Boolean> WAITING = new WeakHashMap<>(); // 同一窗口即使连续换绑多张图，也必须先实际绘制一次才能再次暂缓。
+    private static final WeakHashMap<ViewTreeObserver, WindowPass> WAITING = new WeakHashMap<>(); // 每个窗口只登记一轮取消，值不反向持有窗口，真正绘制后才解除。
     private static final Runnable NONE = () -> {}; // 未接管时也允许绑定端统一撤销。
     private static int reported; // 仅按原因限次诊断，不记录媒体尺寸或消息标识。
     private final View target, part; // 时间目标和真正改变尺寸的绘制面可能不是同一层。
@@ -150,24 +152,65 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         }
     }
 
-    static boolean holdWindow(ViewTreeObserver tree) { // 供单图首测和同包的迟到主体共用窗口预算，返回真才允许暂缓本帧。
-        if (tree == null || !tree.isAlive() || WAITING.containsKey(tree)) return false; // 窗口已失效或上次尚未出画时放行，不能因连续换绑无限拦帧。
-        Handler main = new Handler(Looper.getMainLooper()); // 在主线程完成这次绘制后再安全注销回调。
-        tree.addOnDrawListener(new ViewTreeObserver.OnDrawListener() { // 静态方法内的回调不引用行、尺寸实例或图片。
-            private boolean posted; // 已安排释放时无需再次提交清理。
+    private static final class WindowPass { // 每次允许取消时创建独立凭据，旧消息只能关闭自己这一趟的共享。
+        WeakReference<View> wake; // 同窗所有等待留位或补宽的行合并成一次根视图重绘。
+        boolean sharing = true; // 当前主线程遍历尚未返回，后续组首、图片和迟到主体可以共用这一次取消。
+    }
 
-            @Override // 只有真正进入绘制才允许下一批图片再次暂缓。
-            public void onDraw() { // 其他组件取消的预绘制不算一次成功出画。
-                if (posted) return; // 重入绘制也只提交一次。
-                posted = true; // 回调执行前锁住当前释放任务。
-                main.post(() -> { // 系统不允许在分发绘制时直接移除绘制监听。
-                    WAITING.remove(tree); // 即使原窗口已销毁，也释放弱索引内的占位。
-                    if (tree.isAlive()) safely(() -> tree.removeOnDrawListener(this)); // 只从注册时的窗口撤销本次绘制回调。
-                });
-            }
-        });
-        WAITING.put(tree, Boolean.TRUE); // 监听安装成功才占用窗口预算，弱键不延长窗口寿命。
-        return true; // 本次允许重测后再画，下一次预绘制必须放行。
+    static boolean wakeWindow(ViewTreeObserver tree, View target) { // 仅在本次暂缓被拒绝后登记唤醒，不申请新的绘制限制。
+        if (tree == null || target == null) return false; // 缺少实际窗口或控件时没有可唤醒的对象。
+        try { // 窗口切换期间查询失败不能中断其他行的预绘制。
+            if (Looper.myLooper() != Looper.getMainLooper() || !tree.isAlive()) return false; // 仅主线程可访问有效的窗口索引。
+            WindowPass pass = WAITING.get(tree); // 复用原有实绘监听，不额外排队或主动追帧。
+            if (pass == null || pass.sharing) return false; // 无凭据或同趟仍可共享取消时，不需要解锁后唤醒。
+            if (!target.isAttachedToWindow() || target.getViewTreeObserver() != tree) return false; // 拒绝已离窗或已移到其他窗口的行。
+            View root = target.getRootView(); // 记录实际窗口根，不能让单行回收导致同窗其他请求丢失。
+            if (root == null || !root.isAttachedToWindow() || root.getViewTreeObserver() != tree || root.getRootView() != root) return false; // 只接受仍属于原窗口的真实根视图。
+            if (pass.wake == null) pass.wake = new WeakReference<>(root); // 首个请求登记一次，同窗后续请求不覆盖原根。
+            return pass.wake.get() == root; // 已登记相同根也算成功，失效或换根则拒绝。
+        } catch (RuntimeException | LinkageError ignored) { // 宿主查询异常不能误报已登记。
+            return false; // 由调用方决定是否保留后续自然布局机会。
+        }
+    }
+
+    static boolean holdWindow(ViewTreeObserver tree) { // 返回真表示本趟可以重排，后续遍历在实际出画前一律返回假。
+        if (tree == null) return false; // 没有原窗口时不得取消绘制。
+        try { // 消息队列退出、观察器失效或平台接口异常时优先放行。
+            if (!tree.isAlive() || Looper.myLooper() != Looper.getMainLooper()) return false; // 只在当前主线程操作仍存活的窗口和弱索引。
+            WindowPass waiting = WAITING.get(tree); // 同一窗口在出画前始终使用同一份凭据。
+            if (waiting != null) return waiting.sharing; // 同趟共享已申请的取消，跨趟不能再取消或再注册绘制监听。
+            WindowPass pass = new WindowPass(); // 新窗口或已完成上次绘制的窗口独立申请一次重排。
+            Handler main = new Handler(Looper.getMainLooper()); // 主线程消息只能在当前同步遍历退出后执行。
+            Message reset = Message.obtain(main, () -> pass.sharing = false); // 只关闭本趟共享，不提前解除等待实际绘制的限制。
+            reset.setAsynchronous(true); // 使用公开接口穿过下一轮布局建立的同步屏障，兼容最低支持版本。
+            if (!main.sendMessageAtFrontOfQueue(reset)) return false; // 先保证复位消息在下一轮遍历前执行，入队失败不能给出取消许可。
+            tree.addOnDrawListener(new ViewTreeObserver.OnDrawListener() { // 每个待出画窗口只注册一次，不引用行或视图。
+                private boolean posted; // 避免重复安排同一监听的释放。
+
+                @Override // 只有真正进入绘制才能解除窗口限制，其他监听取消的预绘制不算。
+                public void onDraw() { // 分发过程中不能直接移除本次绘制监听。
+                    pass.sharing = false; // 即使当前遍历最终未取消，进入绘制也须停止共享。
+                    if (posted) return; // 已经排队的释放动作只执行一次。
+                    try { // 投递失败时保持禁止再取消，等待下一次真实绘制尝试清理。
+                        posted = main.post(() -> { // 等系统结束绘制监听分发再注销自身。
+                            boolean released = WAITING.get(tree) == pass && WAITING.remove(tree) == pass; // 仅本轮凭据确实移出索引后才允许唤醒，旧回调不能干预新轮。
+                            if (tree.isAlive()) safely(() -> tree.removeOnDrawListener(this)); // 只移除原窗口上的本次监听。
+                            if (released && pass.wake != null) safely(() -> { // 只在主线程实绘解锁后处理已登记请求，窗口异常不向外传播。
+                                View root = pass.wake.get(); // 仅本次调用临时持有登记的根视图。
+                                pass.wake = null; // 先消费唯一请求，重绘失败也不主动追帧。
+                                if (root != null && tree.isAlive() && root.isAttachedToWindow() && root.getRootView() == root && root.getViewTreeObserver() == tree) root.postInvalidateOnAnimation(); // 仅唤醒仍在原窗口的原根一次。
+                            });
+                        });
+                    } catch (RuntimeException | LinkageError ignored) { // 不能让清理异常中断 TIM 的实际绘制。
+                        posted = false; // 仍处于禁止取消状态，不主动产生额外帧。
+                    }
+                }
+            });
+            WAITING.put(tree, pass); // 复位消息和真实绘制监听均登记成功后，才对同窗后续调用开放共享。
+            return true; // 本趟首个请求允许暂缓，同一趟其余请求无需再占一帧。
+        } catch (RuntimeException | LinkageError ignored) { // 未完成两阶段登记时不能承诺安全拦帧。
+            return false; // 保守放行，不要求调用方重试或撤销其他行。
+        }
     }
 
     private void unobserve() { // 解绑、离窗与预绘制完成共用同一撤销路径。

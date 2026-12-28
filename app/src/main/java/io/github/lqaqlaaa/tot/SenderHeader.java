@@ -32,7 +32,6 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
     private final int[] point = new int[2]; // 只用于检查媒体相对外壳的位置，避免反复分配坐标数组。
     private ViewTreeObserver observer; // 挂窗期间才能复核隐藏槽内迟到的控件。
     private enum Pass { DRAW, RESTORED, RESERVE, WIDEN } // 内层只描述可出画、已交还、待留位或待扩宽，只有外层可以取消窗口绘制。
-    private int wakeups; // 同窗忙时只有限次唤醒，显隐、恢复和离窗均不重置本轮额度。
     private TextView watched, confirmed; // 只凭本轮已确认的控件身份接管，不把非空当作当前消息的证明。
     private boolean firstInsertion; // 仅初次无标签且没有旧交接时允许接收未见过的新标签。
     private final Fill<TextView> fill = new Fill<>(); // 同一轮内跟踪该标签由空变为非空的事实。
@@ -615,16 +614,19 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
             Pass pass = prepare(); // 先核实归属和实测空间，需新留位或补宽时暂不写入。
             if (pass == Pass.DRAW || !target.isAttachedToWindow() || target.getViewTreeObserver() != tree) return true; // 稳定画面或已离开原窗口都不占用额度。
             if (observer != tree && !(closed && pass == Pass.RESTORED)) return true; // 仅本轮主动清理后允许按进入时的原窗口申请一次重排。
-            held = MediaSize.holdWindow(tree); // 同窗尚未实际出画时必定拒绝，显隐和恢复分支不能轮流取消帧。
-            if (pass == Pass.RESERVE) { // 不可先隐藏原槽、抬高点击层或改变顶距再决定是否放行。
-                if (held) reserve(); // 窗口允许重排才开始留位，下一轮仍须实测通过才能安装标题。
-                else if (wakeups < RowWake.LIMIT) { // 同窗另一行先占额度时保留原布局，不依赖用户滑动才重查。
-                    wakeups++; // 只计实际补唤醒，不从恢复路径重新获得次数。
-                    target.postInvalidateOnAnimation(); // 只请求下次核验，不安装图层、不改点击区域。
-                }
-            } else if (pass == Pass.WIDEN) { // 已留位但实测仍放不下的横排不能带着半成品出画。
-                if (!held || !widen()) recover(); // 未获额度不写新宽，撤掉未完成的图层、顶距和原生槽接管。
-                else dirty = true; // 已获额度且发起扩宽，下一帧重新验证实宽和标题带。
+            held = MediaSize.holdWindow(tree); // 同一轮预绘制共享一次暂缓；跨轮要等真实绘制完成，不能连挡两帧。
+            if (pass == Pass.RESERVE) { // 还未留位的昵称在等待期间保留原生显示及热区。
+                if (held) reserve(); // 同窗多行可一起完成首轮留位，不再一行占用一帧。
+                else if (!MediaSize.wakeWindow(tree, target)) stop(); // 有等待中的绘制才登记一次解锁唤醒，窗口失效则交还宿主。
+            } else if (pass == Pass.WIDEN) { // 横排已测过安全宽度，但只能在本趟允许重排时提交宽度下限。
+                dirty = true; // 本轮宽度不足，禁止用旧边界画出半截覆盖标题。
+                if (!liveTitle() || !modeReady(strip)) { stop(); return !held; } // 归属变化时仅撤销本次接管，保留已经申请的单次重排。
+                if (held) { // 只有窗口许可才消耗该留位周期的一次补宽机会。
+                    widthRetried = true; // 已真正尝试补宽，禁止宿主拒绝后无限重试。
+                    if (!widen()) recover(); // 实际写入条件不满足才计为一次失败并退还布局。
+                } else if (MediaSize.wakeWindow(tree, target)) { // 正等待本窗口实绘；保留已有顶距，解锁后重新测量。
+                    if (dock != null) frame.layout(0, 0, 0, 0); // 临时清空尚未对齐的原生点击边界，下一趟由 positionSlot 按实宽重建。
+                } else stop(); // 无法保证被唤醒时立即恢复原槽，不能留下没有标题的永久占位。
             }
         } catch (RuntimeException | LinkageError ignored) { // 仅撤销本次标题，不再递归申请窗口额度。
             stop(); // 清理可能已写入的部分属性，尊重后来接管的宿主值。
@@ -684,7 +686,6 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
             int width = target.getWidth() - left - right; // 按真实留白审核整排宽度。
             if (!measureTitle(width)) { // 昵称不变而铭牌迟到也必须经过同一轮复排。
                 if (media || widthRetried) return recover(); // 媒体不增宽，普通行单次留位只补一次扩宽。
-                widthRetried = true; // 宿主拒绝请求时不能无限拦截绘制。
                 int safe = safeWidth(); // 重读当前行左右净空，不借用旋转前宽度。
                 if (safe <= target.getWidth() || !measureTitle(safe - left - right)) return recover(); // 安全上限仍放不下就交还整排。
                 return Pass.WIDEN; // 完整横排可以扩宽时先申请窗口额度，避免绘制旧宽度上的半截标题。
