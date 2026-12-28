@@ -42,15 +42,33 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
 
       - name: 执行单元测试、发布 Lint 和未签名构建 # 独立任务尽量执行完毕，任一失败仍使本步失败。
         id: build # 供后续汇总区分构建失败和未启动构建。
-        run: gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintRelease :app:assembleRelease # 只对发布变体出包，调试变体仅运行 JVM 单元测试。
+        shell: bash # 使用明确的 Bash 管道失败语义，保留 Gradle 的失败状态。
+        run: | # 仅本次运行器暂存构建输出，不加入上传产物。
+          set -o pipefail # 即使日志复制成功也不能掩盖 Gradle 的非零退出码。
+          gradle --no-daemon --stacktrace --continue :app:clean :app:testDebugUnitTest :app:lintRelease :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/tot-gradle.log" # 原任务与参数不变，同时为失败诊断保留输出。
 
-      - name: 标注阻断构建的 Lint 位置 # 仅在构建失败时读取现有报告，不改变 Gradle 结论。
+      - name: 标注失败任务、Java 编译和 Lint 位置 # 仅在构建失败时读取现有报告，不改变 Gradle 结论。
         if: ${{ failure() && steps.build.outcome == 'failure' }} # 测试或编译先失败时可能没有报告。
         shell: python # 使用运行器现有标准库，无需额外权限或依赖。
-        run: | # 只报告受限的规则名、文件名与行号，不发布完整报告和源码片段。
+        run: | # 只附加受限的阶段、错误类别与位置，不复制源码、路径、环境或异常原文。
+          import os  # 从当前运行器的临时目录读取本次构建记录。
           import re  # 限定注解可包含的字符，拒绝控制符和命令转义。
           from pathlib import Path  # 仅定位当前调试变体报告并取文件名。
           from xml.etree import ElementTree  # 按结构识别阻断错误，不依赖日志排版。
+          trace = Path(os.environ["RUNNER_TEMP"]) / "tot-gradle.log"  # 与上一步使用同一路径，不读取仓库中可能遗留的文件。
+          if trace.is_file():  # 记录不存在时仍继续检查原有 Lint 报告。
+              text = trace.read_text(encoding="utf-8", errors="replace")  # 不让单个非文本字节阻断定位。
+              tasks = re.findall(r"(?:> Task |Execution failed for task ')(:[A-Za-z0-9_:]+)(?: FAILED|')", text)  # 仅提取失败任务标识。
+              for task in sorted(set(tasks))[:5]:  # 按任务去重，限制公开注解数量。
+                  print(f"::error::Gradle 失败任务 {task}")  # 使零用例时也能区分编译与测试启动失败。
+              errors = re.findall(r"([A-Za-z0-9_]+\.java):(\d+): error: ([^\r\n]+)", text)  # 只定位 javac 报出的文件和行号。
+              kinds = ("cannot find symbol", "incompatible types", "reference to", "invalid method reference", "unreported exception", "no suitable method", "method", "variable", "package", "class", "bad operand", "illegal", "constructor", "cannot access", "non-static")  # 仅使用固定的编译错误前缀。
+              for file, line, detail in errors[:8]:  # 优先呈现首批定位，避免重复堆栈刷屏。
+                  kind = next((prefix for prefix in kinds if detail.startswith(prefix)), "compilation error")  # 其他消息不转发原文。
+                  print(f"::error::Java {file}:{line} {kind}")  # 文件名和行号只允许前述白名单字符。
+              causes = re.findall(r"Caused by: (?:[A-Za-z0-9_$]+\.)*([A-Za-z0-9_$]+(?:Exception|Error)):", text)  # 非编译失败只抽取末端异常类名。
+              if causes:  # 无异常堆栈时不推测原因。
+                  print("::notice::Gradle 末端异常 " + causes[-1])  # 不输出可能包含个人路径的异常详情。
           report = Path("app/build/reports/lint-results-release.xml")  # 对应本次 lintRelease 生成的默认报告。
           if not report.is_file():  # 不能把无报告解读为检查通过。
               print("::notice::未生成发布 Lint XML，请检查 Gradle 失败步骤。")  # 不改变之前的失败状态。
@@ -80,6 +98,10 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
               cases = suite.findall("testcase")  # 读取实际的用例节点，不单凭报告文件存在判定成功。
               if suite.tag != "testsuite" or int(suite.attrib["tests"]) != len(cases):  # 拒绝格式错误或声明数量不符的报告。
                   raise SystemExit("JUnit 报告结构或用例数异常：" + report.name)  # 停止汇总，阻止上传不可信产物。
+              if suite.get("name") == "io.github.lqaqlaaa.tot.AppearancePersistenceTest":  # 单列持久化套件，不能拿全项目通过数冒充该套件执行。
+                  passed = [case.get("name") for case in cases if all(case.find(tag) is None for tag in ("failure", "error", "skipped"))]  # 按实际 XML 排除失败、异常和跳过。
+                  cold = "通过" if "fourColdStartsPersistBothSwitchDirections" in passed else "未确认通过"  # 只认可完整开关往返测试的成功记录。
+                  print(f"::notice::配置持久化通过 {len(passed)}/{len(cases)}，独立四进程开关往返：{cold}")  # 只报告固定名称和统计，不转发测试输出。
               total += len(cases)  # 累加本套件记录的全部用例。
               skipped += int(suite.attrib["skipped"])  # 跳过的用例不计入实际执行数量。
               failures += int(suite.attrib["failures"])  # 累加断言失败数量。
