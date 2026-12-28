@@ -5,7 +5,7 @@ import android.app.AlertDialog; // 用原生对话框固定底部操作栏。
 import android.content.Context; // 让控件统一使用面板主题。
 import android.graphics.Color; // 设置标题颜色并解析校验过的六位色值。
 import android.graphics.Typeface; // 区分标题与普通文字。
-import android.graphics.drawable.GradientDrawable; // 绘制预览区及媒体示意块的纯色圆角底。
+import android.graphics.drawable.GradientDrawable; // 绘制媒体示意块的纯色圆角底。
 import android.os.Build; // 限定系统自动深色开关的可用版本。
 import android.os.Handler; // 将读盘与保存结果送回主线程。
 import android.os.Looper; // 识别宿主界面线程。
@@ -15,7 +15,7 @@ import android.text.TextWatcher; // 键入、粘贴和清空都刷新草稿。
 import android.view.Gravity; // 固定收发方向和媒体示例的对齐方式。
 import android.view.View; // 管理控件状态与宿主窗口的分离事件。
 import android.view.WindowManager; // 处理打开面板时窗口令牌刚失效的情况。
-import android.widget.AdapterView; // 监听主题与时间选项。
+import android.widget.AdapterView; // 监听主题、时间及背景选项。
 import android.widget.ArrayAdapter; // 用系统布局展示有序选项。
 import android.widget.Button; // 只在对话框显示并取得按钮后控制交互。
 import android.widget.EditText; // 接收颜色和尺寸并定位校验错误。
@@ -31,8 +31,9 @@ import java.util.concurrent.Executor; // 在界面线程外处理文件读写。
 import java.util.concurrent.Executors; // 让新面板的读取排在此前的保存之后。
 
 final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedListener, View.OnAttachStateChangeListener { // 每个对话框独立持有一份草稿。
-    private static final Executor IO = Executors.newSingleThreadExecutor(); // 队列只接收不可变配置和界面弱引用。
+    private static final Executor IO = Executors.newSingleThreadExecutor(); // 外观与背景共用串行队列，重开时的读取排在已提交保存之后。
     private static final String[] TIMES = {"21:08", "21:08:05", "9:08 PM", "9:08:05 PM", ""}; // 同一示例时刻对应五种格式，末项隐藏时间。
+    private static final ChatWallpaper[] WALLPAPERS = ChatWallpaper.values(); // 选择与回显使用同一枚举顺序，不把下标写盘。
     private final Activity host; // 生命周期只跟随当前 TIM 设置页。
     private final AlertDialog dialog; // 校验和提交时保留当前面板。
     private final Context context; // 统一采用原生日夜对话框样式。
@@ -42,9 +43,16 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
     private final TextView diskStatus; // 展示最近一次读盘或保存复核结果，不随草稿改变。
     private final Switch enabled; // 总开关关闭时也允许编辑下一次启用的配置。
     private final Spinner theme, clock; // 选项下标直接对应主题与时间编号。
+    private final Spinner wallpaper; // 所选项只代表当前面板的背景草稿。
+    private final TextView wallpaperStatus; // 独立提示背景读写状态，不冒充外观保存结果。
+    private final Button saveWallpaperButton; // 仅提交背景的滚动区按钮，不占用原有按钮位。
     private final EditText incoming, outgoing, radius, size; // 收发颜色、圆角和统一长边各自独立编辑。
     private final TextView caption; // 说明预览是否有效，不把草稿当作已保存设置。
+    private final LinearLayout previewSurface; // 背景与气泡示例分层，气泡输入无效时仍显示背景。
     private final LinearLayout preview; // 只绘制本地示例，不使用真实消息。
+    private ChatWallpaper wallpaperOnDisk; // 仅记已读回的背景；空值表示结果未知，允许再次提交。
+    private ChatWallpaper renderedWallpaper; // 缓存预览已绘制的枚举，编辑其他字段时不反复建底图。
+    private boolean renderedDark; // 背景选项相同但昼夜改变时仍须重绘。
     private boolean binding = true; // 批量回显结束前不读取半成品。
     private Button resetButton, saveButton; // 显示后取得实际按钮，关闭后不再操作。
     private boolean pending; // 首次读取或保存期间禁止重置与重复提交。
@@ -95,10 +103,23 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         radius = field("圆角半径（dp）", "0 至 24", true); // 零表示直角。
         clock = choices("消息时间", "24 小时 · 21:08", "24 小时 · 21:08:05", "12 小时 · 9:08 PM", "12 小时 · 9:08:05 PM", "不显示"); // 与时间格式编号一一对应。
         size = field("图片和表情统一长边（dp）", "0 保留原始，或 72 至 240", true); // 原始尺寸不等同于最小尺寸。
+        wallpaper = choices("聊天背景", wallpaperLabels()); // 使用存储契约的选项与名称，读屏可定位单选控件。
+        row(label("切换只更新预览。请单独保存背景；本版本不会更换正式聊天页的背景。", 14, note)); // 说明独立保存及阶段生效范围，不把预览当作生产聊天接管。
         caption = section("样式预览"); // 在示例前提示草稿状态。
-        preview = column(10); // 预览四周保留聊天背景。
+        previewSurface = column(0); // 底图只放在 TOT 本地预览的外层。
+        previewSurface.setMinimumHeight(dp(96)); // 即使没有气泡示例，也保留可见的背景面积。
+        preview = column(10); // 为背景和气泡之间保留固定留白。
         preview.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); // 物理左侧接收、右侧发送。
-        row(preview); // 将预览放在所有可编辑项之后。
+        previewSurface.addView(preview, -1, -2); // 内容可换行增高，隐藏示例时不隐藏背景。
+        row(previewSurface); // 单列宽度随小屏收缩，仍在原滚动区内。
+        wallpaperStatus = label("背景：正在读取。", 14, note); // 磁盘结果与选择草稿分开显示。
+        wallpaperStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); // 状态变化可由读屏播报，不夺取焦点。
+        row(wallpaperStatus); // 保存按钮附近可查最后一次结果。
+        saveWallpaperButton = new Button(context); // 使用系统按钮提供键盘和读屏操作。
+        saveWallpaperButton.setText("保存背景"); // 区分底部栏中原有的「保存」。
+        saveWallpaperButton.setMinHeight(dp(48)); // 保证小屏仍有足够的点击高度。
+        saveWallpaperButton.setSingleLine(false); // 允许大字号文字换行，不挤占原按钮栏。
+        row(saveWallpaperButton); // 保存背景独占一行并随内容滚动。
         body.setPadding(0, 0, 0, dp(16)); // 让预览与按钮栏保持间距。
         dialog = builder.setView(page).setNegativeButton("关闭", null).setNeutralButton("默认", null).setPositiveButton("保存", null).create(); // 显示后接管默认和保存，避免自动关闭。
         enabled.setOnCheckedChangeListener((button, checked) -> refreshSwitch()); // 编辑开关只更新草稿说明与预览。
@@ -117,12 +138,13 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         decor.addOnAttachStateChangeListener(this); // 旋转或退出导致窗口分离时主动收起对话框。
         resetButton.setOnClickListener(v -> { // 恢复默认只编辑草稿。
             if (pending || !live()) return; // 忽略读写期间及窗口关闭后排队的点击。
-            bind(Appearance.defaults()); // 统一从配置契约读取全部默认值。
+            bind(Appearance.defaults()); // 只回填原七项默认值，不改背景选项。
             notice("已回填默认值，点击保存后写入。"); // 不声称已经持久化。
         });
         saveButton.setOnClickListener(v -> save()); // 校验失败不自动关闭面板。
-        busy("读取中"); // 按钮已创建，先锁定全部编辑入口再排队。
-        enqueue(new WeakReference<>(this), null); // 每次打开都重新读盘，不使用进程内快照。
+        saveWallpaperButton.setOnClickListener(v -> saveWallpaper()); // 背景只从自己的提交按钮写入。
+        busy("读取中", false); // 先锁定编辑，再把两类配置的读取排队。
+        enqueue(new WeakReference<>(this), null, host.getApplicationContext()); // 重开时读两类持久化配置，不把宿主窗口交给后台。
     }
 
     private boolean live() { // 只在主线程判断回执或点击是否仍属于可操作窗口。
@@ -185,19 +207,34 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         return null; // 无效草稿不能进入预览或后台队列。
     }
 
-    private void refresh() { // 根据草稿即时更新两侧气泡、时间及媒体大小示意。
+    private ChatWallpaper wallpaperDraft() { // 从控件取得当前背景，不接触持久化配置。
+        int position = wallpaper.getSelectedItemPosition(); // 读取当前选项而非可能延迟到达的回调下标。
+        return position >= 0 && position < WALLPAPERS.length ? WALLPAPERS[position] : null; // 无有效选择时不允许写入。
+    }
+
+    private void refreshWallpaper() { // 背景预览独立于颜色和尺寸字段的合法性。
+        ChatWallpaper selected = wallpaperDraft(); // 只使用当前面板中的值。
+        if (selected == null) selected = ChatWallpaper.THEME; // 仅预览可回退到主题，不隐式提交。
+        int themeId = theme.getSelectedItemPosition(); // 用现有主题的下拉选择判断预览明暗。
+        boolean dark = themeId == 2 || (themeId <= 0 && night); // 跟随模式使用宿主昼夜，固定主题保留原判断。
+        if (selected == renderedWallpaper && dark == renderedDark) return; // 其他字段变动时保留已有可绘制对象。
+        previewSurface.setBackground(ChatWallpaperDrawable.create(context, selected, dark)); // 与自绘聊天使用同一渲染入口，仅设置预览容器。
+        renderedWallpaper = selected; // 新底图装入后才记录已绘制选项。
+        renderedDark = dark; // 同一选项切换昼夜时仍可重建底图。
+    }
+
+    private void refresh() { // 根据草稿即时更新底图、两侧气泡、时间及媒体大小示意。
         if (binding) return; // 等待所有控件完成回填。
+        refreshWallpaper(); // 即使气泡字段暂时无效，背景也能随主题即时更新。
         Appearance a = draft(false); // 不因临时空值弹出错误。
         if (a == null) { // 不让旧示例被误解为当前输入的效果。
-            caption.setText("预览暂停，请检查颜色和尺寸"); // 提醒用户补全输入。
-            preview.setVisibility(View.INVISIBLE); // 保留预览占位，避免编辑时滚动突跳。
+            caption.setText("背景预览 · 请检查颜色和尺寸以恢复气泡示例"); // 说明底图和气泡的预览状态不同。
+            preview.setVisibility(View.INVISIBLE); // 隐藏无效示例并保留占位，底图仍可见。
             return; // 不绘制未经校验的颜色和尺寸。
         }
         caption.setText(a.enabled ? "样式预览 · 示例对话" : "样式预览 · 总开关已关闭"); // 预览不代表已经启用。
         preview.setVisibility(View.VISIBLE); // 合法输入恢复显示。
         preview.removeAllViews(); // 仅替换本地示例，不累加旧视图。
-        boolean dark = a.theme == 2 || (a.theme == 0 && night); // 只有跟随模式使用当前宿主昼夜。
-        preview.setBackground(rounded(dark ? 0xff0e1621 : a.theme == 3 ? 0xffc8ddec : 0xffdbe7d3)); // 聊天衬底随所选主题切换。
         bubble(a, false, "到哪儿啦？"); // 左侧显示接收气泡。
         bubble(a, true, "桥上。看到你啦！"); // 右侧显示发送气泡。
         TextView media = label(a.size == 0 ? "图片和表情 · 原始" : "长边 " + a.size + " dp", 12, Color.WHITE); // 标明尺寸示意，不访问真实媒体。
@@ -231,24 +268,62 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         if (pending || !live()) return; // 读取未完成、重复提交或窗口退出时不写盘。
         Appearance value = draft(true); // 保存前定位第一个错误字段。
         if (value == null) return; // 失败不更改任何配置。
-        busy("保存中"); // 复核完成前禁止编辑，仍允许关闭面板。
+        busy("保存中", false); // 复核完成前禁止编辑，仍允许关闭面板。
         diskStatus.setText("磁盘：正在保存并复核。"); // 不把上次的磁盘状态误当作本次结果。
-        enqueue(new WeakReference<>(this), value); // 写入不依赖宿主窗口是否继续存活。
+        enqueue(new WeakReference<>(this), value, null); // 原保存只写七项，不访问背景存储，也不持有宿主窗口。
     }
 
-    private static void enqueue(WeakReference<SettingsActivity> target, Appearance value) { // 空快照仅表示打开面板时读盘。
-        IO.execute(() -> { // 静态入口只捕获面板弱引用和不可变草稿，读写共用串行队列。
+    private void saveWallpaper() { // 仅冻结和提交背景，不校验或保存其他草稿。
+        if (pending || !live()) return; // 读写期间、快速连点或关闭后都不重复排队。
+        ChatWallpaper value = wallpaperDraft(); // 以点击当时的枚举值作为独立快照。
+        if (value == null || value == wallpaperOnDisk) return; // 忽略无效选择及已确认无需写入的值。
+        busy(null, true); // 同步锁定提交入口，保留原外观按钮的名称。
+        wallpaperStatus.setText("背景：正在保存并读回复核。"); // 不把请求已排队说成已经保存。
+        enqueueWallpaper(new WeakReference<>(this), host.getApplicationContext(), value); // 后台只持有应用上下文、枚举和面板弱引用。
+    }
+
+    private static void enqueue(WeakReference<SettingsActivity> target, Appearance value, Context app) { // 原外观写盘只带快照，打开读盘另带应用上下文。
+        IO.execute(() -> { // 读写共用串行队列，不在后台持有 Activity。
             boolean writing = value != null; // 区分首次读取与主动保存。
             if (writing) logSave("开始写入并复核。"); // 即使面板随后关闭，也能定位保存起点。
             AppearanceStore.Result r = access(value); // 在工作线程等待读盘或保存复核结束。
+            ChatWallpaper initialWallpaper = writing ? null : loadWallpaper(app); // 每次重开都重读背景；原保存不触碰背景。
             String detail = r != null ? r.description() : (writing ? "无法确认保存结果。" : "读取失败，草稿暂用默认值。"); // 异常时仅使用固定说明。
             if (writing) logSave("结果：" + detail); // 在窗口判活前记录结果，不拼接原值或异常。
             new Handler(Looper.getMainLooper()).post(() -> { // 仅在主线程访问窗口与控件。
                 SettingsActivity panel = target.get(); // 到回执交付时才尝试取得面板。
                 if (panel == null || !panel.live()) return; // 旧窗口关闭后不回绑、不弹提示。
+                if (!writing) panel.bindWallpaper(initialWallpaper); // 先回填背景，再由原表单回显统一刷新预览。
                 panel.complete(writing, r, detail); // 只向发起本次操作的面板交付。
             });
         });
+    }
+
+    private static void enqueueWallpaper(WeakReference<SettingsActivity> target, Context app, ChatWallpaper value) { // 单独提交背景并沿用原队列与弱引用交付方式。
+        IO.execute(() -> { // 写入和读回都在同一个后台任务中，后续打开不会插入其间。
+            boolean verified = writeWallpaper(app, value); // 先完成持久化复核，不依赖窗口是否仍打开。
+            new Handler(Looper.getMainLooper()).post(() -> { // 只在主线程交付背景回执。
+                SettingsActivity panel = target.get(); // 排队期间不强持有面板。
+                if (panel == null || !panel.live()) return; // 不在已经关闭或销毁的面板上提示。
+                panel.completeWallpaper(value, verified); // 只更新背景结果及共用的忙碌状态。
+            });
+        });
+    }
+
+    private static ChatWallpaper loadWallpaper(Context app) { // 只经背景存储契约读取持久化值。
+        try { // 读盘故障需回执，不能让界面一直等待。
+            return app == null ? null : ChatWallpaperStore.load(app); // 缺应用上下文时不改用 Activity。
+        } catch (RuntimeException | LinkageError failure) { // 隔离背景读盘故障，不影响七项回显。
+            return null; // 未知值不能当作已确认的默认设置。
+        }
+    }
+
+    private static boolean writeWallpaper(Context app, ChatWallpaper value) { // 成功条件是存储接受写入且按同一契约读回所选枚举。
+        try { // 存储异常和读回复核不一致都交给界面按失败处理。
+            return app != null && ChatWallpaperStore.save(app, value) && loadWallpaper(app) == value; // 写入未成功不假报，写成功也须核对读回值。
+        } catch (RuntimeException | LinkageError failure) { // 避免异常导致忙碌状态得不到释放。
+            return false; // 不自动重试，也不覆盖用户选中的草稿。
+        }
     }
 
     private static AppearanceStore.Result access(Appearance value) { // 不传入宿主，读写使用同一存储入口。
@@ -274,16 +349,35 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         else if (writing && verified && r.value.enabled) hint = "重新进入会话可查看样式。"; // 已开启且开关未变时仅说明样式查看方式。
         diskStatus.setText("磁盘：" + detail + hint); // 保留来源或失败原因，不用草稿代替磁盘值。
         if (!writing || verified) bind(r == null ? Appearance.defaults() : r.value); // 初读采用返回值，保存失败则完整保留输入。
-        busy(null); // 回显完成后才允许编辑和重试。
+        busy(null, false); // 回显完成后才允许编辑和重试。
         if (writing) notice(verified ? "已保存。" + hint : "未能确认保存，当前草稿已保留。"); // 仅复核通过才报告已保存。
     }
 
-    private void busy(String progress) { // 非空文字表示正在读盘或保存，关闭按钮始终可用。
-        pending = progress != null; // 同步拦截已排队的重复点击。
-        for (View view : new View[]{enabled, theme, incoming, outgoing, radius, clock, size, resetButton, saveButton}) { // 覆盖所有可修改或提交草稿的控件。
+    private void bindWallpaper(ChatWallpaper value) { // 打开时单独回显已读到的背景，不被默认或原保存覆盖。
+        wallpaperOnDisk = value; // 留作提交去重依据，读取失败时不假定磁盘值。
+        wallpaper.setSelection((value == null ? ChatWallpaper.THEME : value).ordinal()); // 未读到值只把选择暂置为跟随主题。
+        wallpaperStatus.setText(value == null ? "背景：读取失败，预览暂用跟随主题。" : "背景配置：「" + value.label() + "」。"); // 存储可能回退到主题，不把初始值说成已读验的文件。
+    }
+
+    private void completeWallpaper(ChatWallpaper value, boolean verified) { // 保存后台回执不会重填背景选择或其他字段。
+        wallpaperOnDisk = verified ? value : null; // 失败时不假定旧值仍在，保留原选择并允许用户手动再提交。
+        wallpaperStatus.setText(verified ? "背景：已保存并读回「" + value.label() + "」。" : "背景：未能确认保存，当前选择已保留。"); // 常驻且可播报，只在读回一致后提示成功。
+        busy(null, false); // 完成后按磁盘结果恢复编辑及提交状态。
+    }
+
+    private void updateWallpaperButton() { // 用当前选择和最近确认的磁盘值决定是否可提交。
+        ChatWallpaper selected = wallpaperDraft(); // 读取控件状态，不另取磁盘或更改草稿。
+        saveWallpaperButton.setEnabled(!pending && selected != null && selected != wallpaperOnDisk); // 禁止在途、无选择或无需写入的提交。
+    }
+
+    private void busy(String progress, boolean wallpaperWriting) { // 任一读写期间锁定编辑，关闭按钮始终可用。
+        pending = progress != null || wallpaperWriting; // 同步拦截已排队的重复点击。
+        for (View view : new View[]{enabled, theme, incoming, outgoing, radius, clock, size, wallpaper, resetButton, saveButton}) { // 都按原交互规则锁定，避免后台回执覆盖新编辑。
             view.setEnabled(!pending); // 读写未完成时禁止操作。
         }
-        saveButton.setText(pending ? progress : "保存"); // 在已显示的按钮上区分读取、保存和待提交。
+        saveButton.setText(progress == null ? "保存" : progress); // 原按钮不显示背景保存进度。
+        saveWallpaperButton.setText(wallpaperWriting ? "保存背景中" : "保存背景"); // 仅背景按钮显示自己的提交进度。
+        updateWallpaperButton(); // 背景按钮仍受选择是否已落盘的约束。
     }
 
     private void notice(String message) { // 只发送当前操作的短暂反馈。
@@ -302,10 +396,18 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         return edit; // 供回填和校验定位。
     }
 
+    private static String[] wallpaperLabels() { // 直接从枚举取得真实选项名，与选择下标一一对应。
+        String[] labels = new String[WALLPAPERS.length]; // 给每种背景分配一个可读的选项。
+        for (int i = 0; i < labels.length; i++) { // 保持与枚举数组的同一顺序。
+            labels[i] = WALLPAPERS[i].label(); // 显示契约名称而非内部常量名。
+        }
+        return labels; // 供系统单选控件呈现和播报。
+    }
+
     private Spinner choices(String title, String... values) { // 构建固定顺序的原生单选列表。
         Spinner spinner = new Spinner(context); // 跟随面板的日夜主题。
         spinner.setId(View.generateViewId()); // 避免与兄弟控件标签混淆。
-        section(title).setLabelFor(spinner.getId()); // 让读屏可辨主题与时间。
+        section(title).setLabelFor(spinner.getId()); // 让读屏区分主题、时间和背景。
         ArrayAdapter<String> adapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_item, values); // 用系统布局显示当前值。
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item); // 弹出时显示原生单选条目。
         spinner.setAdapter(adapter); // 固定下标与配置枚举的对应关系。
@@ -344,22 +446,33 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         return view; // 交给调用方定位。
     }
 
-    private GradientDrawable rounded(int fill) { // 创建独立的纯色预览背景。
+    private GradientDrawable rounded(int fill) { // 创建独立的纯色媒体示意背景。
         GradientDrawable shape = new GradientDrawable(); // 不复用其他视图的可变底图。
         shape.setColor(fill); // 填充指定颜色。
         shape.setCornerRadius(dp(10)); // 仅控制卡片外形，不覆盖气泡半径。
-        return shape; // 供媒体和对话预览使用。
+        return shape; // 只供本页媒体示意使用。
     }
 
     private int dp(int value) { // 将布局和草稿中的 dp 转为当前屏幕像素。
         return Math.round(value * context.getResources().getDisplayMetrics().density); // 避免低密度下直接截断。
     }
 
+    private void wallpaperSelectionChanged() { // 背景选择变化只更新本页底图和提交状态。
+        if (binding) return; // 首次回显期间等待两类配置就绪。
+        refreshWallpaper(); // 不重建气泡，也不访问存储。
+        updateWallpaperButton(); // 选择回磁盘值时立即禁止重复写入。
+    }
+
     @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {} // 不保留编辑前的输入，只读最终草稿。
     @Override public void onTextChanged(CharSequence s, int start, int before, int count) {} // 等待编辑完成再统一刷新。
     @Override public void afterTextChanged(Editable s) { refresh(); } // 每次编辑完成仅更新示例。
-    @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { refresh(); } // 切换主题或时间后更新示例。
-    @Override public void onNothingSelected(AdapterView<?> parent) {} // 固定的非空选项不在暂失选择时写入默认值。
+    @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { // 按下拉项类别刷新本地示例。
+        if (parent == wallpaper) wallpaperSelectionChanged(); // 背景切换不碰气泡字段或磁盘。
+        else refresh(); // 主题与时间沿用原示例刷新路径。
+    }
+    @Override public void onNothingSelected(AdapterView<?> parent) { // 选择暂失不视为一次提交。
+        if (parent == wallpaper) wallpaperSelectionChanged(); // 无有效背景时仅回退预览并禁用保存。
+    }
     @Override public void onViewAttachedToWindow(View view) {} // 仅观察原窗口分离，不自动重开对话框。
     @Override public void onViewDetachedFromWindow(View view) { dialog.dismiss(); } // 宿主退出时不留下独立窗口。
 }

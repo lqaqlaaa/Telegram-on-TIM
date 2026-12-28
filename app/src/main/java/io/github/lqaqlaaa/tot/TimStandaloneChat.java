@@ -50,15 +50,20 @@ final class TimStandaloneChat { // 入口安装、窗口提交和原生导航的
             this.account = account; // 读取前后发现账号变化时都能永久失效。
         }
 
+        @Override // 兼容只能消费完整历史列表的调用方。
+        public void read(Consumer<List<ChatState.Message>> callback) { // 旧接口无法表达部分有效，不能把它报成完整。
+            readHistory(result -> callback.accept(result == null || result.incomplete() ? null : result.rows())); // 适配完整回执；失败与不完整统一返回 null。
+        }
+
         @Override // 只有进入页面或用户主动刷新才尝试这个真实只读请求。
-        public void read(Consumer<List<ChatState.Message>> callback) { // 如果首屏服务暂不可用，后续的用户刷新可以重新尝试建立同一个会话桥。
+        public void readHistory(Consumer<ChatController.History> callback) { // 如果首屏服务暂不可用，后续的用户刷新可以重新尝试建立同一个会话桥。
             try { // 解析失败交给控制器自己的错误态，不触发宿主界面。
                 if (history == null) history = TimChatHistory.create(loader, session, account); // 仅在 ABI、会话和账号都通过检查后保存桥。
             } catch (ReflectiveOperationException error) { // 不传递原始错误或伪造空列表；运行异常由控制器处理。
                 callback.accept(null); // 显示读取失败，用户可以决定是否再刷新。
                 return; // 不在一次读取中自行重试或换用其他正常会话。
             }
-            history.read(callback); // 把同一个真实数据源的异步回执交给单会话控制器。
+            history.readHistory(callback); // 保留真实桥返回的完整性标记和已核实记录，不经旧列表适配。
         }
 
         @Override // 本阶段没有经验证的原生发送校验及回执接线。

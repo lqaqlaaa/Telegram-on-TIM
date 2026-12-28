@@ -8,11 +8,17 @@ import java.util.function.Consumer; // 桥可以异步回传单次结果，不�
 
 final class ChatController { // 一个控制器只服务一个会话、一个可见期间。
     enum Delivery { CONFIRMED, REJECTED, UNKNOWN } // 未确认不等于失败，不能据此自动重发。
+    record History(List<ChatState.Message> rows, boolean incomplete) {} // 区分本轮已核实的条目与历史是否读全。
     private static final long READ_LIMIT = 8000L; // 历史未响应时给模块自己的错误态，允许用户再取数。
     private static final long SEND_LIMIT = 15000L; // 未获确证时冻结提交，不将超时当作未发送。
 
     interface Source { // 每个实现只绑定当前已验证的会话，并在分发前确认有效身份。
         void read(Consumer<List<ChatState.Message>> callback); // 非阻塞调用，成功回传不可变或已独占的列表，失败回传 null。
+
+        default void readHistory(Consumer<History> callback) { // 让旧来源沿用原读取接口，有不完整结果的来源可覆盖此方法。
+            read(rows -> callback.accept(rows == null ? null : new History(rows, false))); // 非 null 列表（含空列表）表示完整，null 仍表示读取失败。
+        }
+
         void send(String exactText, Consumer<Delivery> callback); // 仅提交用户明确选择的文本；结果有歧义须如实回传 UNKNOWN。
     }
 
@@ -58,31 +64,48 @@ final class ChatController { // 一个控制器只服务一个会话、一个可
         WeakReference<ChatController> owner = new WeakReference<>(this); // 避免等待底层返回时保活窗口。
         Ui queue = ui; // 异步函数只保留队列和弱引用，不强持有控制器。
         try { // 桥的运行异常只影响本页历史能力。
-            source.read(rows -> queue.post(() -> { // 数据可以从任意线程回来，状态变更只在 UI 队列。
+            source.readHistory(history -> queue.post(() -> { // 历史回执可以从任意线程回来，状态变更只在 UI 队列。
                 ChatController live = owner.get(); // 页面已经释放时可以直接丢弃这一批结果。
-                if (live != null) live.readFinished(token, rows); // 由当前控制器核对是否仍是本次历史。
+                if (live != null) live.readFinished(token, history); // 把已核实条目和完整性一起交给仍在当前页的控制器。
             }, 0L)); // 不引入人为延时，仍把回执排到 UI 队列再处理。
         } catch (RuntimeException | LinkageError error) { // 只使用固定错误提示，不传递宿主异常中的会话内容。
             readFinished(token, null); // 没有成功回执则保留当前快照并等待明确重试。
         }
     }
 
-    private void readFinished(Object token, List<ChatState.Message> rows) { // 一次历史仅接纳第一个仍在当前页的结果。
+    private void readFinished(Object token, History history) { // 一次历史仅接纳第一个仍在当前页的结果。
         if (screen == null || readTicket != token) return; // 退出、超时后补回或重复回调不更新当前窗。
         readTicket = null; // 先撤销身份，后续可以安全发起下一轮。
         ui.cancel(readDeadline); // 尽早取消无效的后备回调。
         readDeadline = null; // 释放这次等待任务。
-        if (rows != null) { // 有效空列表也代表成功，不能和异常混用。
-            try { // 使用生产快照逻辑检查真实数据，然后更新最后一个可信列表。
-                current = new ChatState.Snapshot(title, group, ChatState.Phase.READY, rows, "", false).messages(); // 只留下冻结副本，不缓存宿主列表。
-            } catch (RuntimeException error) { // 列表不符合约定时保留旧记录，不把部分页面报作成功。
-                show(ChatState.Phase.ERROR, "聊天记录格式不受支持，可刷新重试。"); // 只显示固定诊断，不输出任何消息数据。
-                return; // 结束当前失败轮，不自动回退到原版。
-            }
-            show(ChatState.Phase.READY, ""); // 由页面按真实条目决定是否显示空状态。
-        } else { // 取数失败或超时都不清空已证实的旧记录。
+        if (history == null) { // 缺少回执或读取超时都不清空已证实的旧记录。
             show(ChatState.Phase.ERROR, "未能读取聊天记录，可刷新重试。"); // 用户在模块界面内看见原因和可用动作。
+            return; // 失败不是成功空历史，不修改已有列表。
         }
+
+        List<ChatState.Message> verified; // 整份列表校验通过后才允许替换已保存记录。
+        try { // 完整及不完整的条目都必须通过同一套快照校验。
+            verified = new ChatState.Snapshot(title, group, phase, history.rows(), "", false).messages(); // 只留下冻结副本，不缓存来源列表。
+        } catch (RuntimeException error) { // 列表缺失或损坏时保留旧记录，不展示本轮未通过校验的数据。
+            show(ChatState.Phase.ERROR, "聊天记录格式不受支持，可刷新重试。"); // 只显示固定诊断，不输出任何消息数据。
+            return; // 结束当前失败轮，不自动回退到原版。
+        }
+
+        if (history.incomplete()) { // 未读全不能宣称历史已成功加载，即使本轮已核实零条。
+            String note; // 分开说明本轮核实的记录、沿用的旧记录以及无可显示记录三种情况。
+            if (!verified.isEmpty()) { // 只有本轮提供了已核实条目，才使用本地记录提示。
+                current = verified; // 用本轮核实的非空列表替换旧记录。
+                note = "聊天记录读取不完整，仅显示已核实的本地记录，可刷新重试。"; // 保留本轮有部分记录时的原提示。
+            } else if (!current.isEmpty()) { // 本轮核实到零条，但页面仍有上一份可信记录。
+                note = "聊天记录读取不完整，保留上次已核实的记录，可刷新重试。"; // 不把旧快照误称为本轮本地记录。
+            } else { // 本轮和之前都没有可展示的已核实条目。
+                note = "聊天记录读取不完整，暂无已核实的本地记录，可刷新重试。"; // 保留原提示，不把未读全误报为会话为空。
+            }
+            show(ChatState.Phase.ERROR, note); // 沿用既有错误态，保持可刷新且禁止提交消息。
+            return; // 不进入只对完整结果开放的就绪状态。
+        }
+        current = verified; // 只有完整历史才允许用空列表替换已显示记录。
+        show(ChatState.Phase.READY, ""); // 成功后由页面按真实条目决定是否显示空状态。
     }
 
     void send(String text) { // 只由用户在当前页面主动提交，加载与刷新绝不调用此入口。

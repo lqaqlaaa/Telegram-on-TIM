@@ -57,6 +57,8 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
     private List<ChatTimeline.Row> rows = Collections.emptyList(); // 初始没有任何虚构消息。
     private ZoneId zone = ZoneId.systemDefault(); // 时间线首次发布前使用本地时区。
     private Appearance style = Appearance.current(); // 读模块内存配置，不访问布局资源。
+    private ChatWallpaper appliedWallpaper; // 记录已装到本页的模式；首次为 null，保证构造时安装背景。
+    private boolean wallpaperDark; // 记录当前背景对应的明暗状态，用于判断是否需要替换。
     private boolean dark, canSend; // 区分本轮主题和桥授予的发送能力。
     private boolean readOnly; // 只允许由本页的创建方永久开启，不随快照变化。
     private String submitted; // 只跟踪最近一次用户实际提交的原文。
@@ -301,11 +303,11 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         messages.setSelectionFromTop(anchor, offset); // 恢复上翻位置而非强制跳到底部。
     }
 
-    private void applyTheme() { // 所有颜色只取自本页配置和系统明暗模式。
+    private void applyTheme() { // 用模块外观、壁纸和与设置相同的昼夜信号统一绘制本页。
         style = Appearance.current(); // 同一轮绑定共享同一份不可变外观配置。
-        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES; // 从系统配置取得昼夜信号。
-        dark = style.theme == 2 || (style.theme == 0 && night); // 强制经典或日间蓝时不随系统变暗。
-        setBackgroundColor(dark ? 0xFF17212B : 0xFFD6E4E8); // 整页使用不透明背景，加载和故障时同样覆盖。
+        boolean followsNight = style.theme == 0 && HostPalette.night(getContext()); // 只在跟随模式询问宿主昼夜，不读宿主控件或配色。
+        dark = style.theme == 2 || followsNight; // 固定深色始终用深色；两个固定日间主题不随宿主改变。
+        applyWallpaper(); // 构造即安装已保存的背景，加载和故障也不显示宿主底图。
         header.setBackgroundColor(dark ? 0xFF242F3D : 0xFF517DA2); // 经典蓝色导航栏与深蓝模式分别着色。
         composer.setBackgroundColor(dark ? 0xFF242F3D : Color.WHITE); // 编辑区域与消息背景分隔。
         readOnlyNotice.setBackgroundColor(dark ? 0xFF242F3D : Color.WHITE); // 只读栏与普通输入栏沿用同一套明暗底色。
@@ -314,6 +316,23 @@ final class StandaloneChatView extends FrameLayout { // 页面完全由模块创
         draft.setTextColor(dark ? Color.WHITE : 0xFF17212B); // 输入文字跟随主题。
         draft.setHintTextColor(dark ? 0xFF9BAEC0 : 0xFF657B8B); // 提示色弱于实际输入。
         send.setTextColor(dark ? 0xFF7BC6F7 : 0xFF2174A8); // 发送动作使用高对比强调色。
+    }
+
+    private void applyWallpaper() { // 绘图前读取模块快照，同一配置保留现有背景对象。
+        ChatWallpaper next = ChatWallpaperStore.current(getContext()); // 从宿主私有配置初始化，之后使用进程快照。
+        if (next == appliedWallpaper && dark == wallpaperDark) return; // 渲染新消息时不重复创建底图或扰动布局。
+        setBackground(ChatWallpaperDrawable.create(getContext(), next, dark)); // 与设置预览共用同一不透明绘制实现。
+        appliedWallpaper = next; // 仅在实际替换后登记已应用的模式。
+        wallpaperDark = dark; // 主题明暗变化会触发重新绘制，即使壁纸选项未变。
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) { // 从设置返回时同步外观和背景，无需重查消息。
+        super.onWindowFocusChanged(focused); // 保留系统对 View 焦点的处理。
+        if (!focused) return; // 暂时离开窗口时不改当前显示内容。
+        Appearance previous = style; // 保留上轮外观引用，以发现独立于昼夜的气泡设置变更。
+        boolean wasDark = dark; // 记录当前明暗，供宿主不重建窗口的换肤路径比较。
+        applyTheme(); // 背景变化会更新 Drawable，未变化的 Drawable 仍复用。
+        if (previous != style || wasDark != dark) adapter.notifyDataSetChanged(); // 只有其他外观变了才重绑气泡，单独换背景不动列表。
     }
 
     @Override protected void onConfigurationChanged(Configuration config) { // 支持页面未重建时直接切换明暗。

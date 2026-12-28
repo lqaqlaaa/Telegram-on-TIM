@@ -17,20 +17,25 @@ import java.util.function.Supplier; // 只通过主线提供的运行时快照�
 final class TimChatHistory implements ChatController.Source { // 一个实例只服务创建时绑定的普通私聊或群聊。
     static final boolean WRITABLE = false; // 页面接线须传此值；有能力读取历史不代表有能力发送。
     private static final int C2C = 1, GROUP = 2; // 仅使用已核实的 NT 普通私聊、群聊类型，不接受旧版类型编号。
-    private static final int PAGE_COUNT = 15; // 使用原生首屏仓库未重定向时的页大小，只发起一次查询。
+    private static final int PAGE_COUNT = 15; // 使用原生首屏仓库未重定向时的页大小。
     private static final int TEXT_ELEMENT = 1; // MsgUtil 的原生纯文字构造写入此元素类型。
     private static final long LAST_SECOND = 253_402_300_799L; // 与 ChatState 的日期边界一致，不把异常单位带入时间线。
+    private static final long READ_WINDOW_NANOS = 8_000_000_000L; // 与控制器现有 8 秒等待上限对齐，在数据源也拦住超时回执。
 
     private final Abi abi; // 缓存这一版本校验过的反射签名，不逐条搜索方法。
+    private final Object session; // 保留本次绑定的 AIOSession，以便核对会话未在原对象上变化。
     private final Object contact; // 保留 AIOUtil 从当前会话转换出的 Contact，不自行拼接目标。
     private final int chatType; // 保存绑定时的 NT 会话类型，用于请求和记录的归属校验。
     private final String peerUid; // 只在实例内保存原样会话标识，不写日志或构造公开键。
     private final Supplier<String> currentUid; // 主线须从当前运行时提供线程安全的 UID；无有效会话时返回空值。
     private final String boundUid; // 只在内存中保存创建时的 UID，用于门控和判断消息方向。
-    private final AtomicBoolean identityLost = new AtomicBoolean(); // 一旦观察到身份变化或不可用，旧实例不得恢复取数。
+    private final AtomicBoolean identityLost = new AtomicBoolean(); // 任一账号或会话校验观察到失效后，不允许本实例重新取得旧许可。
+    private final Object readLock = new Object(); // 串行化请求替换、回执认领与最终交付，不持锁调用宿主查询。
+    private ReadAttempt active; // 只在读锁内访问；旧代理不能再取得消费者或读取回执数据。
 
-    private TimChatHistory(Abi abi, Object contact, int chatType, String peerUid, Supplier<String> currentUid, String boundUid) { // 保存已经验证的单会话绑定，不在构造函数请求数据。
+    private TimChatHistory(Abi abi, Object session, Object contact, int chatType, String peerUid, Supplier<String> currentUid, String boundUid) { // 保存已经验证的单会话绑定，不在构造函数请求数据。
         this.abi = abi; // 复用已校验的公开反射成员。
+        this.session = session; // 只重新核对这个宿主会话，不从全局寻找替代目标。
         this.contact = contact; // 使用宿主按当前 AIO 构造的对象。
         this.chatType = chatType; // 固定本页的会话类型。
         this.peerUid = peerUid; // 固定本页的原始会话标识。
@@ -52,24 +57,35 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
             String guild = (String) abi.contactGuild.invoke(contact); // 普通私聊和群聊不应携带频道域。
             if ((type != C2C && type != GROUP) || !present(peer) || !noGuild(guild)) throw unavailable(); // 非当前支持范围或会话标识无效时拒绝建立桥接。
             abi.service(); // 只确认 QRoute 能解析为预期的服务，不在创建时调用历史查询。
-            TimChatHistory source = new TimChatHistory(abi, contact, type, peer, currentUid, owner); // 建立固定绑定，后续不随其他页面改变目标。
-            if (!source.sameAccount()) throw unavailable(); // 建立连接期间发生的身份改变使本实例不可用。
+            TimChatHistory source = new TimChatHistory(abi, aioSession, contact, type, peer, currentUid, owner); // 建立固定绑定，后续不随其他页面改变目标。
+            if (!source.sameBinding()) throw unavailable(); // 建立连接期间发生账号或会话变化时使本实例不可用。
             return source; // 仅在校验完成时返回可交给只读页面的数据源。
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 不将宿主错误、参数原文或堆栈带到主线。
             throw unavailable(); // 保留对外约定的异常类别，并用固定原因说明未能建立桥接。
         }
     }
 
-    @Override // 控制器使用此入口提交一个异步的只读首屏请求。
-    public void read(Consumer<List<ChatState.Message>> callback) { // 不等待宿主返回，也不尝试自动找下一页或重试。
-        if (callback == null) return; // 没有结果消费者时无需访问宿主。
-        AtomicBoolean returned = new AtomicBoolean(); // 同一请求的异常路径和宿主回调共用一次性交付闸门。
-        try { // 服务不可用或请求失败时只交付控制器定义的空引用。
-            if (!sameAccount() || !owns(contact, abi.contactChatType, abi.contactPeer, abi.contactGuild)) throw unavailable(); // 不为失效身份或变化后的会话取数据。
+    @Override // 旧调用方没有通道表明结果未完整。
+    public void read(Consumer<List<ChatState.Message>> callback) { // 沿用同一读取流程，但仅交付明确完整的列表。
+        if (callback == null) return; // 没有结果消费者时不访问宿主。
+        readHistory(result -> callback.accept(result == null || result.incomplete() ? null : result.rows())); // 部分成功对旧契约仍是失败，完整的空列表保留。
+    }
+
+    @Override // 新契约分开表达已校验条目和首屏完整性。
+    public void readHistory(Consumer<ChatController.History> callback) { // 每次只读取本实例绑定的普通会话。
+        if (callback == null) return; // 忽略没有接收方的调用，不取消正在正常进行的读取。
+        ReadAttempt attempt; // 当前尝试与之后可能重复发起的读取具有不同的对象标识。
+        synchronized (readLock) { // 更换请求和清理旧消费者需要一起完成。
+            if (active != null) retireLocked(active); // 旧回执即使仍被宿主持有，也不能再解码或交付。
+            attempt = new ReadAttempt(callback); // 从接受本次读取开始计算单调时间预算。
+            active = attempt; // 先登记身份，再调用可能同步返回的宿主 API。
+        }
+        try { // 服务不可用或请求失败时只交付控制器规定的失败。
+            if (!isCurrent(attempt) || !sameBinding()) throw unavailable(); // 不为旧轮次、失效账号或变化后的会话取数据。
             Object service = abi.service(); // 每次从 QRoute 取得宿主业务服务，不跨运行时缓存服务实例。
-            Object listener = Proxy.newProxyInstance(abi.callbackType.getClassLoader(), new Class<?>[] {abi.callbackType}, (proxy, method, args) -> { // 只实现已校验的回调接口，不注册全局监听。
-                if (abi.onResult.equals(method)) { // 仅处理与首屏回调完全相同的签名。
-                    receive(returned, callback, args); // 在解析前验身份，之后交给控制器处理线程与生命周期。
+            Object listener = Proxy.newProxyInstance(abi.callbackType.getClassLoader(), new Class<?>[] {abi.callbackType}, (proxy, method, args) -> { // 只实现已校验的首屏回调，不注册全局监听。
+                if (abi.onResult.equals(method)) { // 只接收首屏回调完全相同的签名。
+                    receive(attempt, args); // 认领回执与核验身份都先于解析消息。
                     return null; // 宿主的 onResult 没有返回值。
                 }
                 if (method.getDeclaringClass() != Object.class) return null; // 不为未知宿主方法实现数据访问或其他行为。
@@ -79,11 +95,11 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
                     case "toString" -> "TimChatHistory.Callback"; // 只返回固定名称，不带任何回执内容。
                     default -> null; // 其他不受支持的对象方法不执行操作。
                 }; // 结束与业务数据无关的对象方法处理。
-            }); // 代理只对应本次首屏请求，不保存在页面或宿主监听表中。
-            if (!sameAccount() || !owns(contact, abi.contactChatType, abi.contactPeer, abi.contactGuild)) throw unavailable(); // 在真正调用前再次核对目标和账号。
+            }); // 代理在宿主尚未回调时也不能保活已被替换的消费者。
+            if (!sameBinding() || !isCurrent(attempt)) throw unavailable(); // 在真正调用前再次核对目标、账号及轮次。
             abi.query.invoke(service, contact, PAGE_COUNT, listener); // 只调用正常的首屏消息历史业务入口。
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 不传递宿主异常原文，也不在失败后补发请求。
-            if (returned.compareAndSet(false, true)) deliver(callback, null); // 若同步回调已经交付，不让后续异常发第二份回执。
+            if (claimFirst(attempt)) finish(attempt, null); // 宿主同步回调若已经认领，不能被调用后的异常覆盖。
         }
     }
 
@@ -92,26 +108,87 @@ final class TimChatHistory implements ChatController.Source { // 一个实例只
         deliver(callback, ChatController.Delivery.REJECTED); // 无论请求内容和当前状态如何，发送始终明确拒绝。
     }
 
-    private void receive(AtomicBoolean returned, Consumer<List<ChatState.Message>> callback, Object[] args) { // 把一个宿主回调转换为一次完整的历史结果。
-        if (!returned.compareAndSet(false, true)) return; // 迟到的重复回调不再次读取数据，也不覆盖已交付结果。
-        List<ChatState.Message> rows = null; // 默认失败，只有完整且通过校验的批次才允许显示。
+    private void receive(ReadAttempt attempt, Object[] args) { // 一次宿主首屏回执只形成一个最终结果。
+        if (!claimFirst(attempt)) return; // 超时、旧轮次和重复回执在读取记录前即被拦截。
+        ChatController.History result = null; // 非成功或无法校验的回执与有效空批次分开。
         try { // 校验失败或字段异常都保留控制器上一份已确认的数据。
-            if (sameAccount() && owns(contact, abi.contactChatType, abi.contactPeer, abi.contactGuild) // 账号和保存的会话仍一致时才能检查回执数据。
-                    && args != null && args.length == 4 && Integer.valueOf(0).equals(args[0]) // 只接受精确回调中的原生成功码，不读取错误文本。
-                    && Boolean.FALSE.equals(args[3]) && args[2] instanceof ArrayList<?> records) { // needContinueGetMsg 为真意味着未完整，Source 无法表明部分成功，必须保留 null。
-                rows = decode(records); // 即使确证成功，也必须把记录逐条验证完才发布快照。
-                if (!sameAccount() || !owns(contact, abi.contactChatType, abi.contactPeer, abi.contactGuild)) rows = null; // 解析过程中身份或会话变化时丢弃整批，不将其交给新页面。
+            if (sameBinding() && isCurrent(attempt) // 账号、会话和请求有效时才能检查回执数据。
+                    && args != null && args.length == 4 && Integer.valueOf(0).equals(args[0]) // 只接受原生首屏成功码，不读取错误文本。
+                    && args[3] instanceof Boolean incomplete && args[2] instanceof ArrayList<?> records) { // 首屏继续标志只表明不完整，缺少此标志不能报成功。
+                List<ChatState.Message> rows = decode(attempt, records); // 将当前会话的真实本地批次复制为独立只读列表。
+                result = new ChatController.History(rows, incomplete); // 续取未核实前保留首批，同时如实交付原生不完整标志。
             }
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 不记录错误原文、账号、昵称或任何消息内容。
-            rows = null; // 无法验证整批时不给出误导性的空成功或部分成功。
+            result = null; // 不把无法验证的批次当成成功或部分成功。
         }
-        deliver(callback, rows); // 回调可能发生在宿主线程，页面队列和退出抑制由 ChatController 负责。
+        finish(attempt, result); // 控制器还会在 UI 队列复核其页面和请求身份。
     }
 
-    private List<ChatState.Message> decode(ArrayList<?> records) throws ReflectiveOperationException { // 只处理完整首屏批次，不修改或缓存宿主列表。
+    private boolean isCurrent(ReadAttempt attempt) { // 用同一把锁在宿主回执和上层调用之间核对尝试。
+        synchronized (readLock) { // 与重新读取、认领和最终交付使用同一顺序。
+            return isCurrentLocked(attempt); // 超时判断使用单调时钟，不受设备时间校准影响。
+        }
+    }
+
+    private boolean isCurrentLocked(ReadAttempt attempt) { // 仅在持有读锁时检查或退役当前尝试。
+        if (active != attempt) return false; // 已被替换或完成的代理不可影响当前尝试。
+        if (System.nanoTime() - attempt.started < READ_WINDOW_NANOS) return true; // 只接受截止前的读取和回执。
+        retireLocked(attempt); // 超时后释放消费者，不让晚回执产生任何历史结果。
+        return false; // 未响应的错误提示由控制器自己的超时负责。
+    }
+
+    private boolean claimFirst(ReadAttempt attempt) { // 首屏回调与宿主抛错争用一次处理权。
+        synchronized (readLock) { // 认领先与退役和新轮次排序。
+            if (!isCurrentLocked(attempt) || attempt.firstClaimed) return false; // 不为同一请求再读一次回执。
+            attempt.firstClaimed = true; // 先标记已认领，才允许读取宿主返回的列表。
+            return true; // 解码不持锁，超时或新轮次仍可撤销交付许可。
+        }
+    }
+
+    private void finish(ReadAttempt attempt, ChatController.History result) { // 最终只交付当前轮的一份可信值或失败。
+        if (!isCurrent(attempt)) return; // 旧轮次不再核对宿主对象，也不会更新页面。
+        if (result != null && !sameBinding()) result = null; // 解析期间账号或会话变化时撤掉整批结果。
+        synchronized (readLock) { // 终结与消费者提交保持同一顺序，避免在新一轮开始后交付旧批次。
+            if (!isCurrentLocked(attempt)) return; // 核对账号和会话期间也可能超时或重发。
+            Consumer<ChatController.History> callback = attempt.callback; // 只暂存当前轮消费者，旧代理随后无需保留它。
+            retireLocked(attempt); // 先作废所有重复回执，再分发；消费者只向控制器队列提交结果。
+            deliver(callback, identityLost.get() ? null : result); // 其他线程已观测失效时也不能分发历史。
+        }
+    }
+
+    private void retireLocked(ReadAttempt attempt) { // 仅在持有读锁且尝试仍为 active 时清理。
+        active = null; // 使正在解码或将来才到达的回执失去交付资格。
+        attempt.callback = null; // 即便宿主暂时保留代理，也不从尝试保活消费者。
+    }
+
+    private boolean sameBinding() { // 核实当前已绑定的账号、宿主会话和查询对象，不寻找新的目标。
+        if (!sameAccount()) return false; // 未经账号许可时不再检查会话或解码记录。
+        try { // 会话转换失败与会话变化一样，都撤销这次绑定的许可。
+            if (owns(contact, abi.contactChatType, abi.contactPeer, abi.contactGuild)) { // 先核对实际用于查询的原 Contact。
+                Object live = abi.toContact(session); // 用 P2 已核实的转换重新读取原 AIOSession 的目标。
+                if (abi.contactType.isInstance(live) && owns(live, abi.contactChatType, abi.contactPeer, abi.contactGuild)) return sameAccount(); // 同类型、同对端且非频道才允许，再复核账号。
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { // 不暴露会话字段或宿主异常，不从其他入口补救。
+        }
+        identityLost.set(true); // 异常或不匹配都永久作废本页源，防止旧会话变回后复活。
+        return false; // 只让控制器看到失败，不交付绑定不明的数据。
+    }
+
+    private static final class ReadAttempt { // 独立尝试不保存宿主回执或已解析的聊天记录。
+        final long started = System.nanoTime(); // 保存本轮开始的单调时刻，用差值判断超时。
+        Consumer<ChatController.History> callback; // 在读锁内访问，终结或替换时释放。
+        boolean firstClaimed; // 在读锁内标记首屏处理权，防止宿主重复回调。
+
+        ReadAttempt(Consumer<ChatController.History> callback) { // 每次读取使用独立对象作为票据。
+            this.callback = callback; // 只在本轮仍有交付资格时保留接收方。
+        }
+    }
+
+    private List<ChatState.Message> decode(ReadAttempt attempt, ArrayList<?> records) throws ReflectiveOperationException { // 校验首批记录，不修改或缓存宿主列表。
         ArrayList<ChatState.Message> result = new ArrayList<>(records.size()); // 每个真实记录最多产生一个自有数据项。
         Set<Long> keys = new HashSet<>(); // 稳定键只在本会话的当前批次内检查，不对外保存。
         for (Object record : records) { // 顺序遍历回传集合，并在读正文之前核验本条会话。
+            if (!isCurrent(attempt) || !sameAccount()) throw unavailable(); // 账号失效、重发或超时即终止继续读记录。
             if (!abi.recordType.isInstance(record) || !owns(record, abi.recordChatType, abi.recordPeer, abi.recordGuild)) throw unavailable(); // 异形或串会话条目拒绝整批，不读其中的发件人和正文。
             long id = (long) abi.recordId.invoke(record); // 使用本会话真实 msgId，不从位置、昵称或时间生成键。
             long seconds = (long) abi.recordTime.invoke(record); // 原生时间组件将此值乘以一千，本页契约直接保存秒。
