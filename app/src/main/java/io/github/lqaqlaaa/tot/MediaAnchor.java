@@ -26,10 +26,14 @@ final class MediaAnchor { // 本类只定位，时间图层的安装和撤销由
 
     private MediaAnchor() {} // 不创建携带行状态的实例。
 
+    static boolean standaloneFace(String type) { // 独立表情用宿主组件分类，不靠文字长度、图片尺寸或文件名猜测。
+        return FACE.equals(type) || STICKER.equals(type) || CHAIN.equals(type); // 行内表情仍是普通正文，相册与引用也不落入此分支。
+    }
+
     static View find(View row, Object component) { // 仅在常规文字或既有媒体路径没有目标时查询。
         if (!(row instanceof ViewGroup) || component == null || Looper.myLooper() != Looper.getMainLooper()) return null; // 空行和后台预处理不访问控件树。
         String type = component.getClass().getName(); // 只按完整组件名分流，不使用业务对象或消息类型字段。
-        if (!ALBUM.equals(type) && !FACE.equals(type) && !STICKER.equals(type) && !CHAIN.equals(type)) return null; // 普通文字缺少底图也不能冒充表情。
+        if (!ALBUM.equals(type) && !standaloneFace(type)) return null; // 普通文字缺少底图也不能冒充表情。
         try { // 隔离当前行的宿主接口或视图结构差异。
             ViewGroup frame = content(row, component); // 从组件本次已绑定的槽位取内容，不扫描整行。
             if (frame == null) return null; // 拒绝错行、隐藏及尚未挂入模板的控件。

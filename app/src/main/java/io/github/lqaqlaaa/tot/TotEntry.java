@@ -64,7 +64,7 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         ClassLoader loader = app.getClassLoader(); // 通过宿主的类加载器解析绘制参数。
         HostPalette.install(loader); // 先解析 TIM 自己的主题开关，确保工厂和正文使用同一信号。
         AppearanceStore.Result initial = Appearance.start(appearanceFile(app), () -> app.getSharedPreferences(TotConfig.PREFS, Context.MODE_PRIVATE).getAll()); // 只在新文件缺失时借宿主应用读取旧模块偏好。
-        log("0.3.1 启动读取：" + (initial.verified() ? "正式配置七项已核对，开关：" + (initial.value.enabled ? "开启" : "关闭") + "。" : initial.description())); // 已核对时只报本次开关，其余沿用原说明。
+        log("0.3.2 启动读取：" + (initial.verified() ? "正式配置七项已核对，开关：" + (initial.value.enabled ? "开启" : "关闭") + "。" : initial.description())); // 已核对时只报本次开关，其余沿用原说明。
         try { // 入口注册与聊天开关无关，否则关闭后无法再开启。
             SettingsHook.install(app); // 仅在受支持的 TIM 内插入外观入口，不启动外部 Activity。
         } catch (Exception | LinkageError failure) { // 无法装配入口时不接管聊天，防止设置失联后无法关闭。

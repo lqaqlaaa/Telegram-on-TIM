@@ -15,7 +15,8 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     private int first = -1, second = -1; // 各记录一次两种异步装饰写过的宽度，顺序不固定。
     private Runnable skin, header, stamp, avatar, size; // 逐个接收本次绑定的恢复动作，不保存消息项。
     private static int errors; // 头像、昵称和时钟分别限次诊断，避免一个故障掩盖另一个。
-    private Runnable late; // 仅在初次缺少接收槽位时排队一次，重绑时取消。
+    private Runnable late; // 暂缺昵称槽时只保留一个补查任务，成功或重绑即停。
+    private int attempts; // 每轮独立计算实际补查次数，不因重复布局重新计数。
     private boolean closed; // 防止行重绑和文字重绑重复撤销同一装饰。
 
     private RowDecor(View root, View target, TextBinding text) { // 只接收本次已核对归属的控件。
@@ -79,7 +80,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
             } catch (RuntimeException | LinkageError failure) { // 即使某类皮肤不支持也应保留别的行能力。
                 report(8, "消息外观", failure); // 不输出宿主内容。
             }
-            if (!outgoing) decor.sender(position, groupHead && !geometry, fresh, night, media, true); // 未知卡片只记录头像边界，昵称保留原生。
+            if (!outgoing) decor.sender(position, groupHead && !geometry && !media, fresh, night, media, true); // 纯媒体不再造标题栏，兼容以普通图片模板发送的自定义表情；文件、引用和行内表情保持头部规则。
             if (!geometry && time > 0L && Appearance.current().clock != 4) { // 时间关闭或没有有效时刻时不占用排版空间。
                 try { // 时间排版不能让头像或群昵称随之失效。
                     float density = target.getResources().getDisplayMetrics().density; // 按实际窗口密度计算避让。
@@ -117,9 +118,15 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
                 report(4, "头像随动", failure); // 不记录身份和具体头像数据。
             }
         }
-        if (firstPass && groupHead && header == null) { // 缺失昵称槽时仅额外查找一次，其他情况由槽位监听处理。
-            late = () -> sender(position, groupHead, fresh, night, media, false); // 重查时再次验证行所有权。
-            root.postOnAnimation(late); // 让原生行在首帧完成子槽创建后再补查，回收时可取消。
+        if (groupHead && header == null) { // 主体先到而昵称槽迟到时，只补装缺失的昵称控制器。
+            int delay = RowWake.delay(attempts); // 复用首屏节奏并严格限制总次数。
+            if (delay < 0) return; // 重试用尽后不再轮询，也不重建头像轨道。
+            late = () -> { // 用最新归属判断代替对旧位置的信任。
+                if (closed || !ChatRows.live(root, target)) return; // 已回收、已换项的行不允许补装旧标签。
+                attempts++; // 真正到达本轮行才计一次。
+                sender(position, true, fresh, night, media, false); // 仅寻找再次出现的槽，不重复安装头像。
+            };
+            root.postOnAnimationDelayed(late, delay); // 未挂窗行的主线程队列在挂窗后开始执行。
         }
     }
 

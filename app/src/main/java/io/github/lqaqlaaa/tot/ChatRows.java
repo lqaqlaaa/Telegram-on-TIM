@@ -19,6 +19,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
     private final WeakHashMap<View, WeakReference<Object>> items = new WeakHashMap<>(); // 仅以弱引用核对本次绑定的对象身份，持有者提前换项也不能沿用旧昵称。
     private final PendingBindings<View, TextBinding> pendingText = new PendingBindings<>(); // 以行和本轮票据交接尚未挂入的正文，避免旧回调取走新候选。
     private final WeakHashMap<View, WeakReference<View>> confirmed = new WeakHashMap<>(); // 仅为同轮换肤保留已确认昵称控件的弱引用，不保存名字或行数据。
+    private final WeakHashMap<View, WeakReference<Retry>> retriesByRow = new WeakHashMap<>(); // 一行只保留一个候查的弱句柄，不让索引保活窗口。
     private final Method root, current, component; // 分别取得行根、当次已绑定项和内容组件。
     private final Method self, group; // 保留 TIM 的方向和分组判断，不重建发送者关系。
     private final Object styles; // 宿主共享的分组工具，不持有本次消息项。
@@ -105,6 +106,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
             problem(error); // 后续仍清理旧装饰。
         }
         try { // 先还原时钟、昵称与头像，再由文字组件恢复原始内距。
+            cancelRetry(view); // 已取回同项待挂正文后撤销旧轮任务，避免重绑时残留挂窗监听。
             confirmed.remove(view); // 任何整行重绑都使上次同步填充信号失效，防止下一行复用旧昵称。
             holders.remove(view); // 先让上一轮排队的媒体定位失效，即使本次原生绑定随后抛错也不回填旧时间。
             items.remove(view); // 宿主抛错或中止当前绑定时不保留旧身份。
@@ -126,14 +128,19 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         } catch (RuntimeException | LinkageError error) { // 昵称异常与媒体、时间分开处理。
             problem(error); // 不记录控件或文字值。
         }
-        if (param.hasThrowable() || frame.root == null || param.args[1] == null) return; // 失败行不得叠加新布局。
+        if (param.hasThrowable() || param.args[1] == null) return; // 宿主绑定失败的行不得安装装饰。
         try { // 仅在根控件与参数对象均未被另一层重绑替换时装饰。
-            if (root.invoke(param.thisObject) != frame.root) return; // 已更换行根则交给下一次完整绑定。
-            holders.put(frame.root, new WeakReference<>(param.thisObject)); // 后续单独换肤时按行根回查持有者。
-            items.put(frame.root, frame.expected); // 回存本轮传入项的弱引用，供局部刷新核对。
-            if (fresh == null && frame.sameName != null && current.invoke(param.thisObject) == frame.expected.get()) fresh = frame.sameName.get(); // SenderHeader 还会再核对本行当前标签是否就是此控件。
-            if (fresh != null && current.invoke(param.thisObject) == param.args[1]) confirmed.put(frame.root, new WeakReference<>(fresh)); // 只登记本次原生填充且仍属于当前行的同一控件。
-            render(param.thisObject, frame.root, param.args[1], frame.text, fresh, 2); // 首次绑定允许异步内容在随后两帧内补查。
+            View row = (View) root.invoke(param.thisObject); // 首次进入时行根可能在原生绑定内部才创建，返回后再取一次。
+            if (row == null || (frame.root != null && row != frame.root) || current.invoke(param.thisObject) != param.args[1]) return; // 已换行或换项不允许沿用该次快照。
+            if (frame.root == null) { // 只有起初无根且现在属于本项的模板才走初建路径。
+                if (holders.containsKey(row)) return; // 不接管另一轮已经登记的行，也不借它的昵称。
+                once(256, "已在首次绑定返回时补获行根，继续装配本行样式。"); // 仅记录首个真实命中。
+            }
+            holders.put(row, new WeakReference<>(param.thisObject)); // 每次绑定都创建独立票据，旧请求不能影响本轮。
+            items.put(row, frame.expected); // 弱引用只用于同一对象的归属判断。
+            if (fresh == null && frame.sameName != null) fresh = frame.sameName.get(); // 只有同步验证过的同项重绑才能交接标签。
+            if (fresh != null && contains(row, fresh)) confirmed.put(row, new WeakReference<>(fresh)); // 不登记已经离开本行的标签。
+            render(param.thisObject, row, param.args[1], frame.text, fresh, RowWake.LIMIT); // 先同步装配，缺失时改用有界的挂窗补查。
         } catch (Exception | LinkageError error) { // 不修改宿主原有调用结果。
             problem(error); // 允许其余行继续使用原生或模块布局。
         }
@@ -148,7 +155,10 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
                     if (contains(frame.root, binding.target)) return; // 已属于本行但对象不同，不能退到弱索引重绘。
                     continue; // 其他行嵌套时继续查上层候选。
                 }
-                if (frame.root == null) return; // 没有可靠根视图就不保留该次候选。
+                if (frame.root == null) { // 首绑尚无根时也允许接住本次消息直接交付的正文。
+                    frame.text = binding; // 仅保留到同步绑定结束，正式装配前还要核对组件和父链。
+                    return; // 不把这一项误交给外层嵌套绑定。
+                }
                 if (binding.target.isAttachedToWindow() && !contains(frame.root, binding.target)) continue; // 已挂窗的控件现在就必须属于该行；预绑定控件交给最终父链检查。
                 frame.text = binding; // 等待原生模板完成最后的边距和高度修订。
                 return; // 每次整行绑定只安装一次装饰。
@@ -161,13 +171,39 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
                     WeakReference<Object> expected = adapter.items.get(candidate); // 独立换肤没有整行栈，须额外排除已换项的模板。
                     if (expected == null || expected.get() != item) return; // 不把旧行确认过的昵称带到其他消息。
                     WeakReference<View> signal = adapter.confirmed.get(candidate); // 独立换肤不重新触发昵称填充，沿用同一轮登记而非猜测标签内容。
-                    adapter.render(holder, candidate, item, binding, signal == null ? null : signal.get(), 0); // 重新计算主题、昵称、时间和头像。
+                    adapter.render(holder, candidate, item, binding, signal == null ? null : signal.get(), RowWake.LIMIT); // 重新计算主题、昵称、时间和头像。
                     return; // 不能继续进入上一级聊天或列表。
                 }
                 candidate = candidate.getParent() instanceof View parent ? parent : null; // 逐级退出当前行。
             }
         } catch (Exception | LinkageError error) { // 独立换肤失败不能回滚已经成功的文字样式。
             adapter.problem(error); // 限制故障日志频次。
+        }
+    }
+
+    static boolean currentText(TextBinding binding) { // 给文字底图的后写复核提供实时行归属，不用延迟时间替代身份。
+        ChatRows adapter = installed; // 只接受已完成安装的行适配器。
+        if (adapter == null || binding == null || Looper.myLooper() != Looper.getMainLooper()) return false; // 后台线程和空绑定不能访问控件。
+        for (View v = binding.target; v != null; v = v.getParent() instanceof View parent ? parent : null) { // 只沿本行祖先链找装饰所有者。
+            if (RowDecor.previous(v) != binding) continue; // 即使控件复用，换绑后的快照也不能接受旧回调。
+            return live(v, binding.target) && RowDecor.previous(v) == binding; // 在反射查询后再次核对实际装饰。
+        }
+        return false; // 未挂入或已撤回的正文不能再被换图。
+    }
+
+    static boolean live(View row, View target) { // 迟到的昵称和已装配的文字都要核对真实消息项及其持有者。
+        ChatRows adapter = installed; // 只取当前主进程入口。
+        if (adapter == null || Looper.myLooper() != Looper.getMainLooper() || !RowDecor.owns(row, target)) return false; // 只有当前装饰能请求复核。
+        WeakReference<Object> ticket = adapter.holders.get(row); // 临时取出本轮票据。
+        WeakReference<Object> expected = adapter.items.get(row); // 不跨任务保留业务对象。
+        Object owner = ticket == null ? null : ticket.get(); // 已回收的持有者不再有资格恢复。
+        try { // 只使用安装阶段核验过的界面查询方法。
+            if (owner == null || expected == null || adapter.root.invoke(owner) != row) return false; // 先确认当前行根仍由同一模板持有。
+            Object actual = adapter.current.invoke(owner); // 只在当前调用栈里比较消息对象身份。
+            return RowWake.current(ticket, adapter.holders.get(row), expected.get(), actual) && contains(row, target) && RowDecor.owns(row, target); // 二次确认重入期间没有换票或移出本行。
+        } catch (Exception | LinkageError error) { // 归属不明时不覆盖原生界面。
+            adapter.problem(error); // 不记录消息或视图对象。
+            return false; // 拒绝此次后写操作。
         }
     }
 
@@ -243,7 +279,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         boolean geometry = target == null || target == view || !contains(view, target); // 业务控件未确认时只借用真实气泡槽的几何。
         if (geometry) { // 不再因为未知卡片而让整个连续头像组在这里断开。
             target = outgoing ? null : shell(view); // 发送侧不需要只为头像创建几何装饰。
-            if (retries > 0) retry(view, item, fresh, deferred, retries - 1); // 外槽已有高度也不代表媒体已挂入，所有仅几何分支最多补查两帧。
+            if (retries > 0) retry(view, item, fresh, deferred, retries - 1); // 不让已出现的空外槽阻止实际主体稍后接入。
             if (target == null) { // 不对尚未挂载的视图或整行强画任何标记。
                 if (retries == 0) once(32, "未确认当前消息主体或气泡槽，保留 TIM 原生显示。"); // 日志不含消息和身份。
                 return; // 等待宿主下次真实绑定。
@@ -253,6 +289,7 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
             file = false; // 定位失败的文件也只能使用边界。
             once(2, "已使用本行气泡槽补全头像轨道，未接管卡片内容。"); // 仅报告实际命中的保守路径。
         }
+        if (!geometry) cancelRetry(view); // 局部刷新已先装配主体时立即撤销几何回退排队。
         BubblePosition position = BubblePosition.from(group.invoke(styles, item)); // 保持 TIM 的单条、首、中、末语义，不按消息内容自行拼组。
         Object info = null; // 仅在当前同步调用内查询显示所需时间和群聊类别。
         try { // 元数据缺失也要登记头像轨道和基础样式。
@@ -272,29 +309,85 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         } catch (Exception | LinkageError ignored) { // 未能确定群聊时不擅自显示名称。
             once(128, "无法核实群聊类别，跳过昵称，继续处理本行其他布局。"); // 不报告会话内容。
         }
+        if (groupHead && MediaAnchor.standaloneFace(type)) { // 单表情与动画贴纸都不应被撑出单独的昵称标题条。
+            groupHead = false; // 仅跳过新增标题，头像、时间和尺寸逻辑继续执行。
+            once(512, "独立表情已跳过模块昵称标题，保留原生内容和头像跟随。"); // 不输出表情及用户数据。
+        }
         RowDecor.bind(view, target, binding, groupHead, groupHead ? fresh : null, position, outgoing, seconds, file, geometry); // 视图定位与异常隔离由各装饰独立负责。
         once(8, "已进入聊天行装饰流程；实际时间绘制、媒体和头像状态见各项诊断。"); // 不冒充真机显示结果。
     }
 
-    private void retry(View view, Object item, View fresh, TextBinding deferred, int remaining) { // 补查最多两个动画帧，不持有业务对象。
-        WeakReference<Object> ticket = holders.get(view); // 每次完整绑定都更换弱引用本身。
-        if (ticket == null) return; // 行已解绑，不再排队。
-        WeakReference<Object> expected = new WeakReference<>(item); // 对同一持有者内部换项也要拒绝旧任务。
-        WeakReference<View> name = new WeakReference<>(fresh); // 不捕获昵称内容。
-        if (deferred != null) pendingText.put(view, ticket, deferred); // 先按当前票据登记，局部重绑或下一帧只有一方能领走。
-        view.postOnAnimation(() -> { // 未挂窗行在挂窗后才执行复查。
-            if (holders.get(view) != ticket) return; // 先拒绝旧任务，不能动新轮次的候选。
-            TextBinding late = pendingText.take(view, ticket); // 仅领取本轮仍未解绑的正文，已撤销则只补查媒体等其他主体。
-            if (!view.isAttachedToWindow() || RowDecor.previous(view) != null) return; // 已离窗或已有新正文时不覆盖现有装饰。
-            Object owner = ticket.get(); // 弱引用失效不尝试重新创建持有者。
-            try { // 反射异常不能打断主线程布局。
-                if (owner == null || root.invoke(owner) != view) return; // 再次确认模板所有权。
-                Object row = current.invoke(owner); // 只接受通知时的同一行。
-                if (row != null && row == expected.get()) render(owner, view, row, late, name.get(), remaining); // 交由 render 再查组件类型和控件是否真的挂入本行。
-            } catch (Exception | LinkageError error) { // 保留已有的基础定位。
-                problem(error); // 只报告异常类别。
+    private void cancelRetry(View view) { // 每次换绑和提前装配完成都先撤掉旧唤醒。
+        WeakReference<Retry> ref = retriesByRow.remove(view); // 先移除索引，避免监听清理时重入。
+        Retry task = ref == null ? null : ref.get(); // 回收过的视图不需要再取回任务。
+        if (task != null) task.close(); // 取消窗口监听和未执行的动画回调。
+    }
+
+    private void retry(View view, Object item, View fresh, TextBinding deferred, int remaining) { // 仅当尚无实际主体时申请一次补查。
+        WeakReference<Object> ticket = holders.get(view); // 同一持有者换项或局部重绑也会换票。
+        WeakReference<Object> expected = items.get(view); // 使用本轮消息身份，不保存消息内容。
+        if (ticket == null || expected == null || expected.get() != item) return; // 已换项不得排队。
+        cancelRetry(view); // 同一行同时只挂一个待执行任务。
+        if (deferred != null) pendingText.put(view, ticket, deferred); // 未挂窗期间由弱票据保留可撤销的正文候选。
+        Retry task = new Retry(view, ticket, expected, fresh, remaining); // 只保留当前装饰需要的弱业务引用。
+        retriesByRow.put(view, new WeakReference<>(task)); // 任务由行监听持有，索引不阻止回收。
+        view.addOnAttachStateChangeListener(task); // 预绑定行不依赖列表下一次滚动。
+        if (view.isAttachedToWindow()) task.onViewAttachedToWindow(view); // 当前已挂窗时直接安排补查。
+    }
+
+    private final class Retry implements View.OnAttachStateChangeListener, Runnable { // 只有真实挂窗后才消耗首屏补查预算。
+        private final View view; // 仅当前行根及其监听持有此任务。
+        private final WeakReference<Object> ticket, expected; // 行票和消息必须同时匹配。
+        private final WeakReference<View> name; // 不跨行保存昵称值。
+        private final int remaining; // 在下一轮实际检查前不再扣减预算。
+        private boolean queued, closed; // 防止重复挂接或已取消的任务复活。
+
+        Retry(View view, WeakReference<Object> ticket, WeakReference<Object> expected, View fresh, int remaining) { // 保存本次装配凭据。
+            this.view = view; // 固定本次真实行根。
+            this.ticket = ticket; // 只比较弱引用对象身份。
+            this.expected = expected; // 引用过期时终止。
+            name = new WeakReference<>(fresh); // 可空的原生昵称控件只作本轮候选。
+            this.remaining = remaining; // 一次绑定内预算单调递减。
+        }
+
+        @Override // 预绑定或临时离窗后再次挂入都走同一检查。
+        public void onViewAttachedToWindow(View v) { // 回调本身不改布局，等当前宿主绑定返回。
+            if (closed || queued || v != view || holders.get(v) != ticket) return; // 拒绝重复通知和过期票据。
+            int delay = RowWake.delay(RowWake.LIMIT - remaining - 1); // 根据本轮已执行次数决定实际间隔。
+            if (delay < 0) { close(); return; } // 用尽预算就移除监听，不创建循环任务。
+            queued = true; // 先标记再安排，保证同时最多一次。
+            v.postOnAnimationDelayed(this, delay); // 首两次与动画同步，之后逐步让出帧预算。
+        }
+
+        @Override // 临时摘挂不应丢掉尚未交付的文字快照。
+        public void onViewDetachedFromWindow(View v) { // 等待原行重挂或彻底换票。
+            queued = false; // 已经出队的旧任务不能再消耗候选。
+            v.removeCallbacks(this); // 不让任务在离窗期间运行。
+        }
+
+        void close() { // 退出任务不主动消费待挂正文。
+            closed = true; // 阻止后续回调再次排队。
+            view.removeCallbacks(this); // 取消本任务的待执行检查。
+            view.removeOnAttachStateChangeListener(this); // 清除本轮窗口监听。
+        }
+
+        @Override // 只重新解析已核验的当前模板，不重放原生绑定。
+        public void run() { // 检查归属后再领正文，不能先领后判挂窗。
+            if (closed || !queued || !view.isAttachedToWindow()) return; // 临时离窗留给下一次挂接。
+            close(); // 先结束本次任务，后续仅由仍未就绪的分支续排。
+            if (holders.get(view) != ticket) return; // 换票时不得清除新一轮索引。
+            retriesByRow.remove(view); // 本次票据上的待执行请求已结束。
+            Object owner = ticket.get(); // 只在本次回调内临时持有模板。
+            try { // 主线程异常不能传回宿主。
+                if (owner == null || root.invoke(owner) != view || RowDecor.previous(view) != null) return; // 新正文已先完成时不拆掉装饰。
+                Object row = current.invoke(owner); // 核对仍由该模板显示的消息对象。
+                if (!RowWake.current(ticket, holders.get(view), expected.get(), row)) return; // 拒绝已过期或已换项的候选。
+                TextBinding late = pendingText.take(view, ticket); // 只有身份和挂窗都成立才消费一次。
+                render(owner, view, row, late, name.get(), remaining); // 主体未就绪时只延续剩余预算。
+            } catch (Exception | LinkageError error) { // 不影响已有的几何边界。
+                problem(error); // 统一输出不含消息数据的错误类别。
             }
-        });
+        }
     }
 
     private void problem(Throwable error) { // 限制行级异常输出内容。
