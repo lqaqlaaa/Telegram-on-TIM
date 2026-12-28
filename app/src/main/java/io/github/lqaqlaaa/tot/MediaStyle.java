@@ -23,6 +23,7 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
     private static final int REPLY_ID = 0x7f09451b; // TIM 4.1.0 的引用选择容器，非外围前景布局。
     private static final int CARD_ID = 0x7f093e7c; // 引用布局包含的原文内卡，两条创建路径使用同一编号。
     private static final int CONTENT_ID = 0x7f093e6b; // TIM 4.1.0 引用内卡下的直属内容层，布局和绑定都会给它加内距。
+    static final int REPLY_TEXT_ID = 0x7f0902d1; // TIM 4.1.0 混排文字工厂也使用单表情的编号，必须结合引用卡后的位置和正文类型核对。
     private static final int PHOTO_ID = 0x7f0902f4; // 独立图片组件给实际图片设置的编号。
     private static final int VIDEO_ID = 0x7f0952ba; // 视频组件给播放容器设置的编号，不指向封面或按钮。
 
@@ -172,8 +173,8 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         try { // 写入前再核对内卡归属，防止识别后发生重绑。
             View card = findCard(target); // 只接受本次外气泡直属的已知内卡。
             if (card == null || !allowReply(target) || !allowReply(card)) return NONE; // 不干扰禁用、选择和正在按压的宿主控件。
-            View content = card.findViewById(CONTENT_ID); // 只定位带内距的布局，不遍历其内部文字和缩略图。
-            if (!(content instanceof RelativeLayout) || content.getParent() != card) return NONE; // 视图被替换时不对旧层级应用尺寸。
+            View content = replyContent(card); // 核对直属且唯一的内容层，不读取预览文字。
+            if (!sameReply(target, card, content)) return NONE; // 写入前再次确认两层仍在原外框内。
             float density = target.getResources().getDisplayMetrics().density; // 以宿主当前窗口密度换算所有留白。
             BubbleLayout box = BubbleLayout.of(outgoing, position, density); // 只复用普通气泡的上下组间距，避免重复套用正文内距。
             if (box == null) return NONE; // 位置或密度无效时保持所有层原样。
@@ -186,27 +187,19 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
             LayerDrawable frame = new LayerDrawable(new Drawable[]{bubble}); // 用单层承载外侧间距，避免改变父布局参数。
             frame.setLayerInset(0, 0, box.insetTop, 0, box.insetBottom); // 只内缩上下空隙，正文留白由外层控件承担。
             Skin outer = new Skin(target, replaceable(target) ? frame : null); // 着色或有状态的宿主外底原样保留，仍可独立收紧内距。
-            Skin inner = new Skin(card, replaceable(card) ? panel(outgoing, night, density) : null); // 内卡原生涟漪不替换，也不再因此缺失竖标。
-            Skin body = new Skin(content, null); // 内容层只调整内距，不替换其背景或内部视图。
             boolean dark = outer.installed == null ? outgoing || night : HostPalette.ink(fill) == 0xFFFFFFFF; // 可换底时以实际填色决定左标明暗，动态皮肤沿用原策略。
-            Stripe stripe = new Stripe(card, outgoing, dark, density); // 只调左标对比度，不改引用标题和缩略图。
-            ReplyLayout lines = new ReplyLayout(); // 每轮只观察这一组引用视图，复用时与原文卡一起解除。
+            Preview preview = new Preview(outgoing, night, dark, density, right, edge, vertical); // 内卡可替换，气泡外层仍只绑定一次。
+            ReplyLayout lines = new ReplyLayout(); // 正文和预览跟随同一外框的真实绑定周期。
             undo = () -> { // 只捕获弱持有控件的清理对象，按写入逆序逐层恢复。
-                stripe.run(); // 先解除尺寸监听并只移除本次竖标。
-                lines.run(); // 解除本次挂窗和绘制监听，再归还卡后正文与专属包装的对齐。
-                body.restore(); // 交还内容层原有四边留白和方向模式。
-                inner.restore(); // 还原宿主内卡外距、背景和内距。
+                lines.run(); // 先解除正文监听，防止清理旧卡时又接管新卡。
+                preview.run(); // 移除当前竖标并归还最新内卡及内容层。
                 outer.restore(); // 最后恢复选择容器，时间和昵称应已由绑定端撤销。
             };
             outer.apply(target); // 先设置可替换的背景，防止其默认内距覆盖后续测量值。
             outer.pad(target, left, box.insetTop + vertical, right, box.insetBottom + edge); // 分组间隙只计一次，底部留六个密度像素供时间定位。
-            inner.apply(card); // 沿用原点击、长按、前景和选区，仅给普通底图补按压反馈。
-            inner.pad(card, 0, 0, 0, 0); // 清掉夹层重复空白，竖标净空只由下一层提供。
-            inner.compact(card, right, Math.max(1, Math.round(3f * density))); // 保留靠尾一侧安全区，引用与下方回复只隔三个密度像素。
-            body.pad(content, Math.round(8f * density), edge, edge, vertical); // 物理左边容纳三 dp 宽的竖标与间隙，保留宿主右上角图标专用留位。
-            lines.apply(target, card, content, outer.installed, fill); // 允许正文晚挂；仅本次外底仍在时才补正文字色。
-            stripe.attach(card); // 最后安装非触摸图形，背景和子控件绘制都不会吞掉竖标。
-            if (outer.installed == null || inner.installed == null) Notice.SKIN.log("引用保留宿主动态背景，已单独应用紧凑间距并挂接左标。"); // 说明保留皮肤时仍执行的操作。
+            preview.bind(card, content); // 首次与之后换卡共用一份可撤销的内卡排版。
+            lines.apply(target, preview, outer.installed, fill); // 只让本次外框的正文监听交接已经核验的预览边界。
+            if (outer.installed == null || preview.inner.installed == null) Notice.SKIN.log("引用保留宿主动态背景，已单独应用紧凑间距并挂接左标。"); // 说明保留皮肤时仍执行的操作。
             else Notice.REPLY.log("引用已应用紧凑气泡和内卡，左标等待实际绘制。"); // 登记成功不等于已经出现在屏幕上。
             return undo; // 交付本次所有层的恢复操作。
         } catch (RuntimeException | LinkageError error) { // 任一层写入失败都不能遗留另一层的半成品。
@@ -216,19 +209,94 @@ final class MediaStyle { // 不缓存消息或行对象，每次绑定都单独�
         }
     }
 
-    private static View findCard(View outer) { // 依据代码与 XML 两条已核验的布局路径检查直接归属。
-        if (!replyTarget(outer)) return null; // 先确认外气泡类型和编号，再进入其子树。
-        View card = outer.findViewById(CARD_ID); // 不在整行其他组件内寻找替代卡片。
-        if (!(card instanceof ViewGroup) || card.getParent() != outer) return null; // 排除嵌套引用、脱离容器的旧卡及错误父级。
-        if (!matches(card, CARD_ID, "com.tencent.mobileqq.aio.msglist.holder.component.reply.ReplyTextRelativeLayout")) return null; // 两条原生创建路径都必须使用同一内卡类型。
-        View content = card.findViewById(CONTENT_ID); // 只用已知编号找到宿主实际设置四边留白的容器。
-        return content instanceof RelativeLayout && content.getParent() == card ? card : null; // 未知布局不冒险覆盖点击区域或预留时间行。
+    private static View direct(View parent, int id) { // 仅核对原文预览的两层直属槽，防止过渡时误认嵌套或同号副本。
+        if (!(parent instanceof ViewGroup group)) return null; // 未挂载的层没有可靠边界。
+        View found = null; // 只接受一个归属明确的槽。
+        for (int i = 0; i < group.getChildCount(); i++) { // 不递归进入标题、文字或缩略图。
+            View child = group.getChildAt(i); // 从本层真实子项判断归属，不靠已脱离的旧父指针。
+            if (child.getId() != id) continue; // 不读取其他子项的业务属性。
+            if (found != null || child.getParent() != parent) return null; // 重叠替换或移除过程中不接管。
+            found = child; // 记录候选，仍需排除同号副本。
+        }
+        return found; // 只在仍属当前父项时供调用方核对类型。
     }
 
-    static boolean sameReply(View outer, View card, View content) { // 晚到回调只认最初三层对象，不凭复用后的相同编号寻找替身。
-        return replyTarget(outer) && card != null && card.getParent() == outer // 先验证选择容器和直属边界，绝不深入原文子树。
-                && matches(card, CARD_ID, "com.tencent.mobileqq.aio.msglist.holder.component.reply.ReplyTextRelativeLayout") // 内卡编号、类型和身份须同时匹配。
-                && content instanceof RelativeLayout && content.getId() == CONTENT_ID && content.getParent() == card; // 内容层被重建时旧绑定立即让出控制权。
+    static View replyContent(View card) { // 绑定和换卡复查使用相同的直属内容层约束。
+        return direct(card, CONTENT_ID); // 内容类型和归属由同一套三层规则复核。
+    }
+
+    static View findCard(View outer) { // 只在首次识别或边界失效后寻找新卡，不按每帧遍历原文。
+        if (!replyTarget(outer)) return null; // 只在已核实的引用外框内查找。
+        View card = direct(outer, CARD_ID); // 只接受直属且唯一的原生预览卡。
+        return sameReply(outer, card, replyContent(card)) ? card : null; // 空档或错误类型不作为正文起点。
+    }
+
+    static boolean sameReply(View outer, View card, View content) { // 旧对象失效时由正文监听在原行重新确认新边界。
+        return replyTarget(outer) && outer instanceof ViewGroup group && card instanceof ViewGroup preview && card.getParent() == outer && group.indexOfChild(card) >= 0 // 排除移除动画中只保留父指针的旧卡。
+                && matches(card, CARD_ID, "com.tencent.mobileqq.aio.msglist.holder.component.reply.ReplyTextRelativeLayout") // 严格验证宿主卡片的类型和编号。
+                && content instanceof RelativeLayout && content.getId() == CONTENT_ID && content.getParent() == card && preview.indexOfChild(content) >= 0; // 同一内卡也可能单独替换内容层。
+    }
+
+    static final class Preview implements Runnable { // 内卡替换只交接本层样式，外框、昵称和时间保持本次绑定不变。
+        private final boolean outgoing, night, dark; // 保留本次绑定的方向、色调和竖标对比度。
+        private final float density; // 新卡复用原窗口密度，不持有上下文。
+        private final int right, edge, vertical; // 仅缓存内卡和内容层使用的安全留白。
+        private Skin inner, body; // 每层仅通过快照弱持有自己的原生控件。
+        private Stripe stripe; // 整张卡替换才重新挂接竖标。
+
+        Preview(boolean outgoing, boolean night, boolean dark, float density, int right, int edge, int vertical) { // 同一行换卡仍采用初始样式。
+            this.outgoing = outgoing; // 保持气泡收发方向。
+            this.night = night; // 保持引用底色模式。
+            this.dark = dark; // 保留竖标明暗选择。
+            this.density = density; // 供圆角和间距换算使用。
+            this.right = right; // 保留物理右侧安全区。
+            this.edge = edge; // 沿用正文上方的内卡留白。
+            this.vertical = vertical; // 保持预览内容的底部间距。
+        }
+
+        View card() { // 从现有快照获取原文卡，不再另存可能过期的边界。
+            return inner == null ? null : inner.owner.get(); // 空档或回收后等待新卡。
+        }
+
+        View content() { // 对内容层单独确认对象身份。
+            return body == null ? null : body.owner.get(); // 防止旧内容层影响同一卡的新内容。
+        }
+
+        void bind(View card, View content) { // 调用方已确认两层对象当前属于同一外框。
+            try { // 换卡中途失败也要解除已安装的部分样式。
+                boolean changed = card != card(); // 只替换内容层时保留原卡背景、外距和竖标。
+                if (changed) { // 整张卡替换时先交还旧卡，再对新卡独立取样。
+                    run(); // 旧竖标和两层快照不再跟随新卡。
+                    inner = new Skin(card, replaceable(card) ? panel(outgoing, night, density) : null); // 保护原生动态底图。
+                    inner.apply(card); // 保留宿主点击和选择事件。
+                    inner.pad(card, 0, 0, 0, 0); // 消除夹层内距，让内容层独立留白。
+                    inner.compact(card, right, Math.max(1, Math.round(3f * density))); // 延续引用与回复之间的间距。
+                }
+                if (content != content()) { // 相同内容层不重复设置内距。
+                    if (body != null) body.restore(); // 单换内容时仅归还上一层的留白。
+                    body = new Skin(content, null); // 新内容的原始内距不能借用旧层的值。
+                    body.pad(content, Math.round(8f * density), edge, edge, vertical); // 给竖标和原生内容留出空间。
+                }
+                if (changed) { // 防止同卡多次挂接覆盖层。
+                    stripe = new Stripe(card, outgoing, dark, density); // 新竖标仅归属新卡。
+                    stripe.attach(card); // 由本卡监听后续尺寸变化。
+                }
+            } catch (RuntimeException | LinkageError error) { // 异常不能把半套样式留给下次复用。
+                run(); // 撤销本次内层写入。
+                throw error; // 由调用处执行其余清理与脱敏诊断。
+            }
+        }
+
+        @Override // 换卡、空档和最终解绑共用一次性清理。
+        public void run() { // 先解除本轮所有权，再恢复旧卡，避免重入时撤销新卡。
+            Stripe oldStripe = stripe; // 保存需要移除的本次竖标。
+            Skin oldBody = body, oldInner = inner; // 冻结原内容层和卡片各自的快照。
+            stripe = null; // 重复清理不重复移除覆盖层。
+            body = inner = null; // 旧边界不再有资格识别回复正文。
+            if (oldStripe != null) oldStripe.run(); // 先停止对旧卡尺寸的监听。
+            if (oldBody != null) oldBody.restore(); // 恢复旧内容层内距。
+            if (oldInner != null) oldInner.restore(); // 交还旧卡原底、内外距。
+        }
     }
 
     static boolean allowReply(View outer) { // 绑定和迟到复核共用交互保护，动态背景另按安装对象判断。

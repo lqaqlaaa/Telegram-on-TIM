@@ -383,12 +383,27 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         private final WeakReference<View> row; // 不让子控件的临时监听强持有原行。
         private WeakReference<View> endpoint; // 真实主体可能单独进入预览再回到原窗口。
 
+        private final RowWake.Arrival arrival = new RowWake.Arrival(); // 同一票据内只为真实回归或换实例给出新的补查机会。
+        private int endpointId = View.NO_ID; // 旧控件被回收后仍可用原资源编号寻找布局信号，编号不证明消息身份。
+        private WeakReference<View> watchedSlot; // 仅在主体离开时观察本行气泡槽，不能把原行留在窗口级监听中。
+
+        private void watch(View next) { // 局部换控件即使不改变行根尺寸也会重新排版内容槽。
+            View old = watchedSlot == null ? null : watchedSlot.get(); // 只操作本轮曾登记的实际槽位。
+            if (old == next) return; // 重复离窗或重复布局不叠加监听。
+            if (old != null) old.removeOnLayoutChangeListener(this); // 换槽、恢复或撤票时立即释放原槽。
+            watchedSlot = next == null ? null : new WeakReference<>(next); // 保持行索引对控件树的弱引用约束。
+            if (next != null) next.addOnLayoutChangeListener(this); // 不替换 TIM 自己的层级变化监听。
+        }
+
         Ticket(Object owner, View rootView) { // 持有者和行根必须同时匹配才能恢复。
             super(owner); // 对持有者仍采用原有的弱引用语义。
             row = new WeakReference<>(rootView); // 确保回收的聊天行不被监听延长生命。
         }
 
         void track(View next) { // 记录最近一次实际装配的最内层正文或媒体控件。
+            watch(null); // 主体已确定或本票撤销，结束临时槽监听。
+            endpointId = next == null ? View.NO_ID : next.getId(); // 使用最近一次成功装配的真实编号，撤销时清空。
+            arrival.see(next); // 建立已交付身份基线，不为当前稳定主体重复排队。
             View previous = endpoint == null ? null : endpoint.get(); // 不依赖旧布局尺寸或屏幕坐标。
             if (previous == next) return; // 不累积重复监听。
             if (previous != null) previous.removeOnAttachStateChangeListener(this); // 换主体后不响应旧控件。
@@ -403,7 +418,18 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
         }
 
         private void check(View view) { // 不扫描列表，不定时轮询，实际主体在位时不触发反射或重绘。
-            if (!bound || holders.get(view) != this || !view.isAttachedToWindow() || RowDecor.ready(view) || retriesByRow.containsKey(view)) return; // 已装配、换票和在途任务都直接跳过。
+            if (holders.get(view) != this || !view.isAttachedToWindow() || retriesByRow.containsKey(view)) return; // 换票、离窗和已有在途任务都不再排队。
+            if (RowDecor.ready(view)) { // 临时移动可能在布局完成前就已恢复。
+                watch(null); // 原装饰仍有效时不跟踪多余的内容槽布局。
+                return; // 保持原有时间、头像和图片尺寸。
+            }
+            if (endpointId != View.NO_ID) { // 只有曾经成功装配且有稳定资源号的主体才允许按布局边沿唤醒。
+                View slot = shell(view); // 获取本行唯一的真实气泡槽，不搜索整个列表。
+                watch(slot); // 即使本次补查仍为空，也能在下次实际插入子项时得到通知。
+                View candidate = (slot == null ? view : slot).findViewById(endpointId); // 同编号只用来提示可能发生了替换，实际主体仍由 render 解析。
+                boolean arrived = arrival.see(candidate); // 明确记录空槽，使同一对象回来也可触发一次。
+                if (!bound && !arrived) return; // 首次补查落空后只响应新实例或从空到有，稳定布局不重试。
+            } else if (!bound) return; // 无编号主体继续依赖已登记的实际挂窗或绑定事件。
             WeakReference<Object> ref = items.get(view); // 只读本轮消息的弱身份。
             Object item = ref == null ? null : ref.get(); // 不让等待过程持有消息。
             if (item == null || get() == null) return; // 已回收的模板不可再装配。
@@ -418,7 +444,14 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
 
         @Override // 即使不更换模板，原控件也可能在预览期间被移出后放回。
         public void onLayoutChange(View view, int l, int t, int r, int b, int ol, int ot, int or, int ob) { // 关注归属而非只看宽高差。
-            check(view); // 缺少主体时才安排精确核验。
+            View home = row.get(); // 区分行根回调与暂时监听的气泡槽回调。
+            if (home == null || holders.get(home) != this) return; // 拒绝已回收行或已失效票据。
+            if (view != home && (watchedSlot == null || watchedSlot.get() != view || !contains(home, view))) return; // 旧槽快照不得唤醒其他行。
+            try { // 宿主自定义槽查找失败不能打断整行排版。
+                check(home); // 只对真实行根核验现有装饰。
+            } catch (RuntimeException | LinkageError error) { // 不兼容布局保留宿主行为。
+                problem(error); // 不记录当前消息或视图内容。
+            }
         }
 
         @Override // 缓存行原样挂回不保证重新经过整行绑定。
@@ -427,13 +460,26 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
             if (home == null || holders.get(home) != this) return; // 行已回收或换票时不认领。
             if (view != home && (endpoint == null || endpoint.get() != view || !contains(home, view))) return; // 移进预览窗口不属于返回聊天行。
             if (!retriesByRow.containsKey(home)) bound = true; // 只由真实挂回事件续一次检查预算。
-            check(home); // 已有主体由它自己的窗口监听恢复，缺失的才重装。
+            try { // 避免自定义槽位在挂窗期间尚未初始化时抛到宿主。
+                check(home); // 主体缺失或尺寸装饰已因归属失效才需要补装。
+            } catch (RuntimeException | LinkageError error) { // 不重放可能已经安排的恢复任务。
+                problem(error); // 只记录故障类别。
+            }
         }
 
         @Override // 暂时离窗不等于换消息，保留弱票据供重挂核对。
         public void onViewDetachedFromWindow(View view) { // 具体任务由 Retry 的同类监听暂停，此处只清理失效持有者。
             View home = row.get(); // 不将临时离窗的正文误当作行根。
-            if (home != null && get() == null) remove(home); // 模板确实消失才释放两处监听。
+            if (home == null || holders.get(home) != this) return; // 旧回调不能监听新票据的槽位。
+            if (get() == null) { remove(home); return; } // 模板回收后同时释放根、主体和临时槽监听。
+            if (view == home) { watch(null); return; } // 整行离窗时不等待局部布局，重挂由根回调处理。
+            if (endpoint == null || endpoint.get() != view || endpointId == View.NO_ID || !home.isAttachedToWindow()) return; // 只在已挂窗行的已知主体离开时观察。
+            try { // 离窗回调发生时旧父链可能还在，不能在这里立即重装。
+                arrival.see(null); // 标记已离开，避免同一对象挂回被当作稳定布局。
+                watch(shell(home)); // 在新控件首次布局前监听原行内容槽。
+            } catch (RuntimeException | LinkageError error) { // 仍有整行布局和原控件挂回两条恢复路径。
+                problem(error); // 不把可选的槽监听故障带回宿主。
+            }
         }
     }
 
@@ -532,12 +578,14 @@ final class ChatRows extends XC_MethodHook { // 不改宿主的绑定参数、�
             Object owner = ticket.get(); // 只在本次回调内临时持有模板。
             try { // 主线程异常不能传回宿主。
                 if (owner == null || root.invoke(owner) != view) return; // 已回收或换行时不再操作旧控件。
-                if (RowDecor.ready(view)) { // 排队期间原控件可能已回到行内。
-                    holders.get(view).bound = true; // 前面已验证当前票据，原装饰可继续响应下一次真正移出。
-                    return; // 保留现在的头像、昵称和时间，不重复绑定。
+                Object row = current.invoke(owner); // 即使看似就绪，也先确认模板仍显示原消息。
+                Ticket live = holders.get(view); // 反射调用可能触发行重绑，使用调用后的真实票据。
+                if (!RowWake.current(ticket, live, expected.get(), row)) return; // 禁止旧任务为已换项的行续期或重装。
+                if (RowDecor.ready(view)) { // 原控件及其装饰可能在排队期间已经恢复。
+                    live.bound = true; // 同一消息可在下次真实移出时再次核验。
+                    live.watch(null); // 不再等待已经回归的主体。
+                    return; // 保留现有的头像、昵称和时间，不重复绑定。
                 }
-                Object row = current.invoke(owner); // 核对仍由该模板显示的消息对象。
-                if (!RowWake.current(ticket, holders.get(view), expected.get(), row)) return; // 拒绝已过期或已换项的候选。
                 TextBinding late = pendingText.take(view, ticket); // 只有身份和挂窗都成立才消费一次。
                 render(owner, view, row, late, name.get(), remaining); // 主体未就绪时只延续剩余预算。
             } catch (Exception | LinkageError error) { // 不影响已有的几何边界。

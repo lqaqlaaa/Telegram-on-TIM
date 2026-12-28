@@ -62,4 +62,51 @@ public class InitialRowTest { // 只验证纯规则，不把结果表述为真�
         assertFalse(MediaAnchor.allowHeader(false, false, true, false, MediaAnchor.ALBUM_PANEL)); // 相册组中和组尾不得增加标题。
         assertFalse(MediaAnchor.allowHeader(true, true, true, false, MediaAnchor.ALBUM_PANEL)); // 即便占位误带相册编号也不能绕过几何保护。
     }
+
+    @Test // 模拟旧主体移出，空布局后出现同一行的新控件。
+    public void arrivalAfterGapSignalsOnceForReplacement() { // 首次绑定建立基准，重复布局不重启恢复。
+        RowWake.Arrival arrival = new RowWake.Arrival(); // 为当前票据创建独立的信号记录。
+        Object first = new Object(); // 用对象身份代表绑定时已存在的控件。
+        Object replacement = new Object(); // 新控件不需要依赖宽高变化即可识别。
+        assertFalse(arrival.see(null)); // 首次布局为空不能触发。
+        assertTrue(arrival.see(first)); // 首个非空对象建立比较基准。
+        assertFalse(arrival.see(first)); // 同一实例连续出现不重复报告。
+        assertFalse(arrival.see(null)); // 移出后清除基准而不触发。
+        assertFalse(arrival.see(null)); // 连续缺失不产生额外信号。
+        assertTrue(arrival.see(replacement)); // 新控件挂回时只报告一次到达。
+        for (int i = 0; i < 12; i++) assertFalse(arrival.see(replacement)); // 稳定布局不得重复消耗恢复机会。
+    }
+
+    @Test // 验证原控件短暂离开与原位换成等值对象是两种独立的到达条件。
+    public void arrivalRecognizesReturningAndEqualButDistinctInstances() { // 按引用而非值判断是否还是同一个候选。
+        RowWake.Arrival arrival = new RowWake.Arrival(); // 仅保存这一票的观察结果。
+        Object original = new String("same"); // 使用等值但独立分配的测试对象，不读取任何宿主内容。
+        Object equal = new String("same"); // 相同内容不能掩盖实际的控件替换。
+        assertEquals(original, equal); // 核实测试输入在值语义下相等。
+        assertNotSame(original, equal); // 核实二者的引用身份不同。
+        assertTrue(arrival.see(original)); // 首次出现需要记录。
+        assertFalse(arrival.see(null)); // 控件移出使原来的基准失效。
+        assertTrue(arrival.see(original)); // 原对象回来也需要通知一次。
+        assertFalse(arrival.see(original)); // 回归后保持稳定则停止通知。
+        assertTrue(arrival.see(equal)); // 未经历空帧也能识别等值替换。
+        assertFalse(arrival.see(equal)); // 新实例成为后续比较基准。
+    }
+
+    @Test // 到达只负责通知，不能让旧票据或已换项的消息重新获得授权。
+    public void independentArrivalCannotAuthorizeExpiredTicket() { // 让新旧两张票分别观察同一控件。
+        RowWake.Arrival oldTicket = new RowWake.Arrival(); // 以旧票独占的记录对象代表其身份。
+        RowWake.Arrival liveTicket = new RowWake.Arrival(); // 同行换票必须有独立的比较基准。
+        Object item = new Object(); // 模拟未变的消息身份。
+        Object candidate = new Object(); // 两票可同时收到同一控件的布局信号。
+        assertTrue(liveTicket.see(candidate)); // 当前票先建立自己的基准。
+        boolean signal = oldTicket.see(candidate); // 已失效的票据仍可能收到迟到通知。
+        assertTrue(signal); // 必须真实产生信号，不能靠无通知掩盖权限判断错误。
+        assertFalse(signal && RowWake.current(oldTicket, liveTicket, item, item)); // 消息相同也不能用新信号复活旧票。
+        assertFalse(liveTicket.see(candidate)); // 旧票的观察不得干扰新票去重。
+        assertFalse(liveTicket.see(null)); // 清空当前票的基准，模拟再次移出。
+        assertFalse(oldTicket.see(candidate)); // 一张票清空不能连带清空另一张票。
+        assertTrue(liveTicket.see(candidate)); // 当前票仍能收到原控件回归信号。
+        assertFalse(RowWake.current(liveTicket, liveTicket, item, new Object())); // 即使当前票有效，换消息后仍须拒绝。
+        assertTrue(RowWake.current(liveTicket, liveTicket, item, item)); // 只有当前票与当前消息都匹配才通过身份核验。
+    }
 }

@@ -201,4 +201,92 @@ public class StampFitTest { // 所有输入均为人工构造的像素，不需�
         assertFalse(StampFit.keptExtent(34, 33, 0)); // 不能靠缩小图片或表情让出空间。
         assertFalse(StampFit.keptExtent(1, 100, Integer.MAX_VALUE)); // 极值相加时仍须拒绝。
     }
+
+    @Test // 同一尺寸的图片预览返回或列表缓存行重新可见时也要唤醒。
+    public void sameBoundsVisibilityChangesWakeOnce() { // 以下模拟预绘制收到的可见性和布局信号，不代替真机绘制。
+        StampFit.Recovery state = new StampFit.Recovery(); // 每行绑定独占自己的状态。
+        assertFalse(state.observe(false, false, false)); // 预取未上屏时不投递任务。
+        assertTrue(state.observe(true, true, false)); // 首次可见时核对一次定位。
+        assertFalse(state.observe(true, true, false)); // 正常滚动不得为同一几何反复调度。
+        assertTrue(state.observe(false, true, false)); // 预览遮住原图时暂停已有图形。
+        assertFalse(state.observe(false, false, true)); // 隐藏期间即使回调缺失也不装回覆盖层。
+        assertTrue(state.observe(true, true, false)); // 原尺寸再现，即使没有布局通知也能恢复。
+        state.detached(); // 列表实际摘下缓存行，解绑与临时离窗由绘制端区分。
+        assertTrue(state.observe(true, true, false)); // 同一行重挂后重新检查一次。
+    }
+
+    @Test // 宿主清空覆盖层时，挂载对象本身可能仍然存活且尺寸不变。
+    public void lostOverlayDoesNotStartAPermanentLoop() { // 以是否丢失绘制回调模拟覆盖层状态。
+        StampFit.Recovery state = new StampFit.Recovery(); // 只比较本次绑定前后两次采样。
+        assertTrue(state.observe(true, true, false)); // 初次登记时覆盖层完整。
+        assertTrue(state.observe(true, true, true)); // 只丢回调也应重挂。
+        assertFalse(state.observe(true, true, true)); // 连续缺失不能逐帧重试。
+        assertFalse(state.observe(true, true, false)); // 已修复不需要再主动重绘。
+        assertTrue(state.observe(true, true, true)); // 后续独立的清层事件仍能被处理。
+    }
+
+    @Test // 旧路径会在两帧未稳定后永久解绑已留位的文字。
+    public void laterMeasurementResumesWithoutReplenishingWrites() { // 文字延迟就绪和留位额度是两种不同的状态。
+        StampFit.Recovery state = new StampFit.Recovery(); // 对照同一次绑定跨越多帧和焦点切换的行为。
+        assertTrue(state.observe(true, true, false)); // 首次有效布局允许尝试定位。
+        assertTrue(state.claimText()); // 初次留位由实际测量触发。
+        for (int frame = 0; frame < 12; frame++) assertFalse(state.observe(true, false, false)); // 超过旧重试窗口也不能自行循环发任务。
+        assertTrue(state.observe(true, true, false)); // 最终稳定但坐标不变时也能收到恢复信号。
+        assertTrue(state.claimText()); // 上次已撤回且条件合适时允许纠偏一次。
+        state.observe(false, false, false); // 预览隐藏没有真正离窗。
+        state.observe(true, true, false); // 同一窗口重新可见可以重画，但不重置留位次数。
+        assertFalse(state.claimText()); // 拒绝第三次尺寸写入，避免反复重排。
+        state.detached(); // 真正离窗后才归零。
+        assertTrue(state.claimText()); // 重新挂窗的一轮可再次请求空间。
+    }
+    @Test // 两次覆盖层移除之间没有完整预绘制，也要接受第二次失联。
+    public void immediateSecondRemovalIsDetectedButRepeatedClearsStop() { // 仅成功取回绘制回调才通知已挂载。
+        StampFit.Recovery state = new StampFit.Recovery(); // 从已经显示的普通行开始。
+        state.observe(true, true, false); // 先取得稳定布局。
+        assertTrue(state.observe(true, true, true)); // 第一次失联触发重新定位。
+        state.mounted(); // 刚刚装回，宿主还未发出下一帧。
+        assertTrue(state.observe(true, true, true)); // 没有中间健康帧也不会漏掉第二次清层。
+        state.mounted(); // 连续补挂仍成功。
+        assertTrue(state.observe(true, true, true)); // 允许有限的连续恢复。
+        state.mounted(); // 已达连续恢复上限，不再逐帧互抢。
+        assertFalse(state.observe(true, true, true)); // 持续清层不能引起自激重绘。
+        assertFalse(state.observe(true, true, false)); // 真正恢复的自然帧解除连续保护。
+        assertTrue(state.observe(true, true, true)); // 之后独立发生的清层仍可恢复。
+    }
+
+    @Test // 只有同一行已经稳定且不再持有旧留位时才检查补偿。
+    public void settledHeaderAndPreviewHaveBoundedRecovery() { // 两次普通机会用尽，再模拟昵称高度和预览变化。
+        StampFit.Recovery state = new StampFit.Recovery(); // 只操作生产恢复状态，不借用宿主控件。
+        state.observe(true, true, false); // 当前行已可见。
+        assertFalse(state.stable(160, 80, 8, false)); // 首次取样不补额。
+        assertTrue(state.claimText()); // 首次留位。
+        assertTrue(state.claimText()); // 常规纠偏。
+        assertFalse(state.stable(160, 80, 8, false)); // 原样重排不得重新申请。
+        assertTrue(state.stable(160, 80, 20, false)); // 外框不变但昵称高度已落定。
+        assertTrue(state.claimText()); // 只允许一次新的尺寸申请。
+        assertFalse(state.stable(160, 80, 8, false)); // 来回跳动不反复补额。
+        assertFalse(state.claimText()); // 不能继续争夺宽高。
+        state.observe(false, false, false); // 同窗预览临时隐藏主体。
+        state.observe(true, true, false); // 主体可见但尚未通过几何核对。
+        assertFalse(state.stable(0, 80, 8, false)); // 未测量不能取走机会。
+        assertTrue(state.stable(160, 80, 8, false)); // 原尺寸恢复也可以补一次。
+        assertTrue(state.claimText()); // 消费本次回归机会。
+        assertFalse(state.claimText()); // 不恢复完整的两次额度。
+        state.focus(true); // 单独获焦不是一次预览往返。
+        assertFalse(state.stable(160, 80, 8, false)); // 重复通知不补额。
+        state.focus(false); // 预览开启另一个窗口。
+        state.focus(true); // 关闭预览回到原聊天。
+        assertTrue(state.stable(160, 80, 8, false)); // 焦点真实往返也能恢复。
+        assertFalse(state.stable(160, 80, 8, false)); // 只能消费一次。
+    }
+
+    @Test // 模拟引用外框和内距不变、正文末行向右增长的同一帧。
+    public void replyRechecksLastLineBeforeDrawing() { // 时间从一百五十二开始，同行须保留六像素。
+        assertTrue(fit.clearsLine(200, 100, 146, 70, 87, false)); // 最初刚好能够同行。
+        assertTrue(StampFit.replyFits(6, fit.replyBottom(100, 6, 70))); // 上方卡片不侵入时间区。
+        assertFalse(fit.clearsLine(200, 100, 147, 70, 87, false)); // 同宽容器内正文变宽一像素即失去净距。
+        assertFalse(StampFit.replyFits(6, fit.replyBottom(100, 6, 87))); // 按真实正文底边重算后须立即停画。
+        assertFalse(StampFit.replyFits(6, -1)); // 无可靠几何同样拒绝。
+        assertTrue(StampFit.replyFits(18, fit.replyBottom(112, 18, 87))); // 直到新增底带实际到位才恢复。
+    }
 }

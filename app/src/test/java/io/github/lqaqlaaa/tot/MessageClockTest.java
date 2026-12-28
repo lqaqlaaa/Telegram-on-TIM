@@ -94,4 +94,46 @@ public class MessageClockTest { // 所有预期值均独立给出，不用待测
         assertNull(MessageClock.format(midnight, null, 1)); // 带秒选项不能替代缺失时区。
         assertNull(MessageClock.format(4_102_444_800L, ZoneOffset.UTC, 3)); // 末端排除规则也适用于十二小时制。
     }
+
+    @Test // 核对官方基础主题，强制主题时宿主昼夜不能颠倒时间层级。
+    public void classicAndBlueClocksMatchTheEffectiveBubble() { // 预设底色使用生产配置生成，时间色独立对照 Telegram Android 原值。
+        Appearance classic = new Appearance(true, 1, 0, 0, 12, 0, 144); // 强制经典，下面传入夜间宿主验证覆盖优先级。
+        assertEquals(0xFFA1AAB3, color(classic, false, true)); // 白底接收时间是灰蓝而非黑色正文。
+        assertEquals(0xFF70B15C, color(classic, true, true)); // 浅绿发送时间使用同色系的独立绿色。
+        Appearance day = new Appearance(true, 3, 0, 0, 12, 0, 144); // 强制日间蓝，只有发送气泡改用蓝底。
+        assertEquals(0xFFA1AAB3, color(day, false, true)); // 白色接收侧仍走经典接收键。
+        assertEquals(0xF78CAABD, color(day, true, true)); // 蓝底发送时间不能丢失主题中的透明度。
+    }
+
+    @Test // 深色和跟随模式分别测试两侧，避免把系统深色直接当作用户选项。
+    public void nightClockTracksThemeAndDirection() { // 方向相同但实际底色改变时必须重新选色。
+        Appearance night = new Appearance(true, 2, 0, 0, 12, 0, 144); // 在浅色宿主中固定深蓝主题。
+        assertEquals(0xD98091A0, color(night, false, false)); // 接收时间使用原始蓝灰与透明度。
+        assertEquals(0xFF8FBCDF, color(night, true, false)); // 发送时间使用不透明浅蓝。
+        Appearance follow = Appearance.defaults(); // 默认主题跟随宿主明暗，配色计算不决定是否安装回调。
+        assertEquals(0xFF70B15C, color(follow, true, false)); // 日间发送先使用经典绿。
+        assertEquals(0xFF8FBCDF, color(follow, true, true)); // 同一快照切到夜间应改用深蓝时间色。
+    }
+
+    @Test // 使用正文实际的黑白分界灰度，确保自选底不会误用预设或原样照搬正文。
+    public void customClockUsesSecondaryInkAndKeepsDirection() { // 两侧分别跨越黑白反转阈值。
+        Appearance custom = new Appearance(true, 1, 0xFF757575, 0xFF767676, 12, 1, 0); // 经典模式下逐侧覆盖气泡颜色。
+        assertEquals(0xCCFFFFFF, color(custom, false, false)); // 深一档采用次级白，完整黑字在此处不合适。
+        assertEquals(0xB3000000, color(custom, true, false)); // 浅一档采用次级黑，不沿用绿色时间。
+        assertEquals(0xB3000000, MessageClock.timeColor(true, 0xFFFFFFFF, 0xFF000000)); // 发送自选纯白不能套用接收键。
+        assertEquals(0xCCFFFFFF, MessageClock.timeColor(false, 0xFF3E618A, 0xFFFFFFFF)); // 接收自选深蓝不能套用发送键。
+    }
+
+    private static int color(Appearance settings, boolean outgoing, boolean night) { // 只走配置和纯色计算，不构造 Android 控件。
+        int fill = settings.fill(outgoing, night); // 读取实际主题和单侧覆盖共同决定的底色。
+        return MessageClock.timeColor(outgoing, fill, HostPalette.ink(fill)); // 与气泡时间绘制共用正文对比方向。
+    }
+
+    @Test // 同一图形随预览透明度往返时，不能丢掉主题透明度或持续衰减。
+    public void drawableAlphaRespectsIntrinsicOpacity() { // 以深蓝接收的 D9 为原始通道。
+        assertEquals(0, MessageClock.scaledAlpha(217, 0)); // 完全淡出时没有残影。
+        assertEquals(109, MessageClock.scaledAlpha(217, 128)); // 半透明时只折算一次并四舍五入。
+        assertEquals(217, MessageClock.scaledAlpha(217, 255)); // 恢复时不应将时间变成不透明白字。
+        assertEquals(128, MessageClock.scaledAlpha(255, 128)); // 经典不透明时间和媒体白字直接跟随整体透明度。
+    }
 }

@@ -33,6 +33,7 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
     private int capW, capH; // 每个方向只接受一次父容器实测纠偏，防止越量越小。
     private float factor = 1f; // 记录实际写入的统一比例，不能撤销后来的宿主变换。
     private boolean queued, closed; // 合并同帧通知，并拒绝解绑后已经出队的旧回调。
+    private boolean abandoned; // 仅标记原行归属失效，不能让正常退让或认领耗尽触发整行重装。
 
     static Runnable apply(View target) { // RowDecor 只在非引用媒体分支、安装时间之前调用。
         if (target == null || Looper.myLooper() != Looper.getMainLooper()) return NONE; // 后台预处理不能读取宿主视图。
@@ -255,7 +256,13 @@ final class MediaSize implements Runnable, View.OnLayoutChangeListener, View.OnA
         return true; // 本轮继续走统一参数校验、比例计算及副本提交。
     }
 
+    boolean active() { // 供行装饰判断是否需要恢复尺寸绑定，不代表仍在监听或已改写尺寸。
+        return !abandoned; // 只有失去归属才要求重装，直接关闭的控制器仍视为本轮已处理。
+    }
+
     private void abandon() { // 迟到回调发现原位置已经不再承载本次消息时，只移除旧监听。
+        if (closed) return; // 正常退出后的迟到回调不能把已结束的绑定改判为待恢复。
+        abandoned = true; // 先标记归属失效再清理，原控件回到聊天行后可按当前消息重新装配。
         if (photo != null) { // 不改变非单图既有的恢复顺序。
             installed = null; // 不向新项或预览写回旧行参数。
             oldType = null; // 不还原上一条消息的缩放方式。

@@ -31,6 +31,8 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
     private final int gap; // 标题与正文间的独立净空。
     private final int[] point = new int[2]; // 只用于检查媒体相对外壳的位置，避免反复分配坐标数组。
     private ViewTreeObserver observer; // 挂窗期间才能复核隐藏槽内迟到的控件。
+    private enum Pass { DRAW, RESTORED, RESERVE, WIDEN } // 内层只描述可出画、已交还、待留位或待扩宽，只有外层可以取消窗口绘制。
+    private int wakeups; // 同窗忙时只有限次唤醒，显隐、恢复和离窗均不重置本轮额度。
     private TextView watched, confirmed; // 只凭本轮已确认的控件身份接管，不把非空当作当前消息的证明。
     private boolean firstInsertion; // 仅初次无标签且没有旧交接时允许接收未见过的新标签。
     private final Fill<TextView> fill = new Fill<>(); // 同一轮内跟踪该标签由空变为非空的事实。
@@ -384,8 +386,8 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
         return false; // 其他变化按原生可见性处理。
     }
 
-    private boolean handBack(LinearLayout line) { // 原为 GONE 的组首已经内绘后才出现可操作身份时，不能只撤销图形让整排消失。
-        if (nativeVisibility < 0) return true; // 从未接管的外槽保持宿主原状，避免在稳定帧反复查询消息。
+    private Pass handBack(LinearLayout line) { // 原为 GONE 的组首已经内绘后才出现可操作身份时，不能只撤销图形让整排消失。
+        if (nativeVisibility < 0) return Pass.DRAW; // 从未接管的外槽保持宿主原状，避免在稳定帧反复查询消息。
         boolean candidate = nativeVisibility == View.GONE && frame.getVisibility() == View.GONE && appliedTop >= 0 && strip == line && identityAction(line); // 仅已完成本轮留位且迟到身份命中的同排可申请临时显示。
         release(); // 先撤回覆盖层及模块内距，原先可见的槽按原值正常恢复。
         if (candidate && liveTitle() && frame.getVisibility() == View.GONE && identityAction(line)) { // 归还布局可能重入，写入前重新核实同消息、同排和当前显隐。
@@ -393,7 +395,7 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
             frame.setVisibility(View.VISIBLE); // 只让已确认的原生身份与昵称在原槽交互，不复制热区或字符。
             report(1024, "已确认同一条组首消息的迟到交互身份，暂时恢复原生昵称槽。"); // 不输出具体身份或控件对象。
         }
-        return false; // 等原生按最新外槽和内距重新布局。
+        return Pass.RESTORED; // 等原生按最新外槽和内距重新布局。
     }
 
     static final class Placement { // 可点击槽的几何和所有权校验不依赖 Android 视图，供生产分支和单测共用。
@@ -526,7 +528,7 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
         return true; // 只有真正发起布局请求才推迟绘制。
     }
 
-    private boolean reserve() { // 只接管已核实的整排；外槽与正文留位在同一轮生效。
+    private void reserve() { // 仅在窗口已许可暂缓本帧后写入原槽和气泡留位，不能在放行帧插入未完成的标题。
         strip = (LinearLayout) watched.getParent(); // 记录同一行的原生横排，后续绘制不得换用其他对象。
         nativeVisibility = frame.getVisibility(); // 重试时以宿主最新可见性为基准。
         if (canDock(strip)) { // 有点击的昵称必须由真实原生槽承载，不能仅仅复制画面。
@@ -541,20 +543,29 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
         } else if (nativeVisibility != View.GONE) frame.setVisibility(View.GONE); // 仅允许无交互的横排走原覆盖图形路径。
         originalTop = host.getPaddingTop(); // 保存未加标题的基准上内距。
         contentHeight = StampFit.bodyHeight(host.getHeight(), originalTop, host.getPaddingBottom()); // 无标准行框时必须保留原内容高度。
-        if (originalTop < 0 || contentHeight <= 0) return recover(); // 原有布局无法容纳内容时不覆盖它。
+        if (originalTop < 0 || contentHeight <= 0) { // 原有布局无法容纳内容时不覆盖它。
+            recover(); // 由本轮恢复路径交还已经修改的属性，不再申请第二次窗口额度。
+            return; // 结束此次留位，禁止在撤销后继续写入标题。
+        }
         left = media ? 4 * gap : Math.max(6 * gap, host.getPaddingLeft()); // 接收侧尽量与正文起点对齐并避开圆角。
         right = media ? 4 * gap : Math.max(3 * gap, host.getPaddingRight()); // 窄媒体和引用也给右上角留位。
         titleTop = media ? originalTop + 3 * gap : Math.max(originalTop, 5 * gap); // 正文保留上方透明间距，媒体留出顶角净空。
         int safe = safeWidth(); // 将昵称最大测量宽度限定在当前行可用范围内。
         int limit = Math.min(safe, Math.max(target.getWidth(), Math.min(row.getWidth() / 2, 100 * gap))); // 短句先保留紧凑布局，不能超过安全上限。
         if (!measureTitle(limit - left - right)) { // 紧凑宽度下的换行不再立即放弃整个标题。
-            if (limit >= safe || !measureTitle(safe - left - right)) return recover(); // 仅以行内最大安全宽度再测一次，仍非单行则恢复原生，不裁字或改写文本。
+            if (limit >= safe || !measureTitle(safe - left - right)) { // 仅以行内最大安全宽度再测一次，仍非单行则恢复原生，不裁字或改写文本。
+                recover(); // 由本轮恢复路径交还已经修改的属性，不再申请第二次窗口额度。
+                return; // 结束此次留位，禁止在撤销后继续写入标题。
+            }
         }
         widen(); // 初次可与上内距一起申请，下一帧只按实际宽度绘制。
         int top = titleTop + strip.getHeight() + (media ? 3 * gap : gap); // 按整排行高保护比昵称更高的徽标和正文净空。
         int extra = top - originalTop; // 每轮只增加一次标题带。
         originalHeight = host.getMinimumHeight(); // 最小行框可能高于单行字体自然高度。
-        if (extra <= 0 || (long) extra + host.getHeight() > 0x00FFFFFF || (long) extra + originalHeight > 0x00FFFFFF) return recover(); // 拒绝高度溢出与异常测量。
+        if (extra <= 0 || (long) extra + host.getHeight() > 0x00FFFFFF || (long) extra + originalHeight > 0x00FFFFFF) { // 拒绝高度溢出与异常测量。
+            recover(); // 由本轮恢复路径交还已经修改的属性，不再申请第二次窗口额度。
+            return; // 结束此次留位，禁止在撤销后继续写入标题。
+        }
         if (originalHeight > 0) { // 保护原最小行框，不挤压单行正文。
             appliedHeight = originalHeight + extra; // 登记本次增加的高度下限。
             host.setMinimumHeight(appliedHeight); // 不设固定高度，保留多行自然增长能力。
@@ -562,7 +573,6 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
         appliedTop = top; // 写入前登记唯一的顶部留位值。
         pad(appliedTop); // 标题内距与原生外槽收起在同一轮生效。
         dirty = false; // 下一帧使用实测几何复核，期间发生重填会重新标脏。
-        return false; // 不在尚未让位的旧布局上绘制。
     }
 
     private boolean room() { // 检查真实内容未被挤掉，不把内距写入当成布局已生效。
@@ -596,9 +606,33 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
         return available >= contentHeight; // 非标准快速文字严格保留原有内容高度。
     }
 
-    @Override // 只消费窗口已有的帧，稳定时不主动重绘或重排。
-    public boolean onPreDraw() { // 即使收起的外槽没有布局通知也能发现迟到的标签。
-        if (closed || !target.isAttachedToWindow()) return true; // 旧窗口快照不得复活上次绑定。
+    @Override // 整个昵称控制器只有这里可以暂缓绘制，同窗所有行、单图和迟到主体共用一次额度。
+    public boolean onPreDraw() { // 只在真正需要重排时申请，稳定帧与未确认的原生槽直接放行。
+        ViewTreeObserver tree = observer; // 保存进入时的确切窗口，清理可能注销观察器。
+        boolean held = false; // 只有共享预算实际授权后才允许返回取消。
+        try { // 窗口失效或宿主拒绝安装观察时不能阻断聊天页。
+            if (closed || tree == null || !tree.isAlive() || !target.isAttachedToWindow() || target.getViewTreeObserver() != tree) return true; // 拒绝离窗、跨窗和过期监听。
+            Pass pass = prepare(); // 先核实归属和实测空间，需新留位或补宽时暂不写入。
+            if (pass == Pass.DRAW || !target.isAttachedToWindow() || target.getViewTreeObserver() != tree) return true; // 稳定画面或已离开原窗口都不占用额度。
+            if (observer != tree && !(closed && pass == Pass.RESTORED)) return true; // 仅本轮主动清理后允许按进入时的原窗口申请一次重排。
+            held = MediaSize.holdWindow(tree); // 同窗尚未实际出画时必定拒绝，显隐和恢复分支不能轮流取消帧。
+            if (pass == Pass.RESERVE) { // 不可先隐藏原槽、抬高点击层或改变顶距再决定是否放行。
+                if (held) reserve(); // 窗口允许重排才开始留位，下一轮仍须实测通过才能安装标题。
+                else if (wakeups < RowWake.LIMIT) { // 同窗另一行先占额度时保留原布局，不依赖用户滑动才重查。
+                    wakeups++; // 只计实际补唤醒，不从恢复路径重新获得次数。
+                    target.postInvalidateOnAnimation(); // 只请求下次核验，不安装图层、不改点击区域。
+                }
+            } else if (pass == Pass.WIDEN) { // 已留位但实测仍放不下的横排不能带着半成品出画。
+                if (!held || !widen()) recover(); // 未获额度不写新宽，撤掉未完成的图层、顶距和原生槽接管。
+                else dirty = true; // 已获额度且发起扩宽，下一帧重新验证实宽和标题带。
+            }
+        } catch (RuntimeException | LinkageError ignored) { // 仅撤销本次标题，不再递归申请窗口额度。
+            stop(); // 清理可能已写入的部分属性，尊重后来接管的宿主值。
+        }
+        return !held; // 所有取消都必须持有同一窗口的真实授权，拒绝或失效时正常出画。
+    }
+
+    private Pass prepare() { // 已有标题通过实测即可继续显示，布局变更仅返回所需动作。
         try { // 宿主不兼容时只撤回本行标题。
             if (broken || !sameRow()) return stop(); // 绘制异常或换行立即退出。
             TextView name = label(frame); // 从本行专用横排重新核对唯一主昵称。
@@ -610,7 +644,7 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
                 firstInsertion = false; // 移除后挂回不再获得新建资格。
                 watch(name); // 切断旧监听后只允许当前控件通知。
                 sample(name, inserted ? name : null); // 后续替换必须等待自己的真实改写或空转非空。
-                if (changed) return false; // 防止在旧内距上重复留位。
+                if (changed) return Pass.RESTORED; // 防止在旧内距上重复留位。
             } else if (name != null && (confirmed == null || name.length() == 0)) { // 补足同一标签没有触发文字回调的首次填充和清空。
                 sample(name, null); // 只允许本轮亲自观察到空转非空，复用残留值不会随帧数获得确认。
             }
@@ -618,16 +652,16 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
             if (!usable(name) || !target.isShown() || target.getWidth() <= 0 || target.getHeight() <= 0) { // 未确认、空标签及不可见目标都不作画。
                 if (nativeVisibility >= 0 || revealed != null) { // 清空或离开可见区域时也要撤回临时显示。
                     release(); // 先撤销内距和图形，不留空头部。
-                    return false; // 还原后再放行绘制。
+                    return Pass.RESTORED; // 还原后再放行绘制。
                 }
                 report(2, "组首昵称未确认填充或布局未就绪，保留 TIM 原状并等待更新。"); // 不输出姓名、长度或行号。
-                return true; // 未写入布局时不阻塞窗口。
+                return Pass.DRAW; // 未写入布局时不阻塞窗口。
             }
             LinearLayout line = (LinearLayout) name.getParent(); // usable 已核实当前标签、横排及其所属外槽。
             if (revealed != null) { // 临时交还期间不反复重装图形，也不再次覆盖宿主新写的显隐。
-                if (revealed == line && frame.getVisibility() == View.VISIBLE && identityAction(line)) return true; // 原生仍负责同排交互时只做轻量结构检查。
+                if (revealed == line && frame.getVisibility() == View.VISIBLE && identityAction(line)) return Pass.DRAW; // 原生仍负责同排交互时只做轻量结构检查。
                 release(); // 交互消失、换排或宿主重新接管时归还本轮显示权。
-                return false; // 待下一次布局重新判断能否内绘。
+                return Pass.RESTORED; // 待下一次布局重新判断能否内绘。
             }
             if (dock == null && !transferable(line)) { // 交互横排不能进入只画图形的路径。
                 if (!canDock(line)) { // 未知交互、额外内容或变换仍交还宿主。
@@ -636,25 +670,24 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
                 }
                 if (nativeVisibility >= 0) { // 标题内绘之后才获得点击能力，先撤掉旧图和顶距再按原生槽重装。
                     release(); // 同一排不允许两份画面或留位。
-                    return false; // 在原生几何还原后再定位。
+                    return Pass.RESTORED; // 在原生几何还原后再定位。
                 }
             }
             boolean reset = nativeVisibility >= 0 && (strip != line || !modeReady(line) || host.getPaddingTop() != appliedTop); // 宿主换参、层级失效或回写顶距都要复核。
             if (added && !reset && !dirty && !line.isLayoutRequested() && !name.isLayoutRequested() && intact(line, 0) && (dock == null || (!frame.isLayoutRequested() && frame.getHeight() == line.getHeight() && frame.getWidth() == line.getWidth()))) { // 模板重新压缩过原槽时不能跳过点击边界复核。
                 if (dock == null && line.isDirty()) invalidateSelf(); // 真实原槽自行响应更新，仅图形模式需代为刷新。
-                return true; // 稳定滚动不重复测量或查询消息。
+                return Pass.DRAW; // 稳定滚动不重复测量或查询消息。
             }
             if (!liveTitle()) return stop(); // 只有在首次接管、晚填重排或有限恢复前才核实当前消息项。
-            if (nativeVisibility < 0) return reserve(); // 每次重新留位必须基于刚核实的当前消息。
+            if (nativeVisibility < 0) return Pass.RESERVE; // 首次或恢复后需要重新留位，未获窗口许可前保持原生布局。
             if (reset || !room()) return recover(); // 同一绑定内原生回写或暂时空间不足才消耗有限恢复次数。
             int width = target.getWidth() - left - right; // 按真实留白审核整排宽度。
             if (!measureTitle(width)) { // 昵称不变而铭牌迟到也必须经过同一轮复排。
                 if (media || widthRetried) return recover(); // 媒体不增宽，普通行单次留位只补一次扩宽。
                 widthRetried = true; // 宿主拒绝请求时不能无限拦截绘制。
                 int safe = safeWidth(); // 重读当前行左右净空，不借用旋转前宽度。
-                if (safe <= target.getWidth() || !measureTitle(safe - left - right) || !widen()) return recover(); // 完整横排仍放不下就整体回退。
-                dirty = true; // 等父级确认新宽再复查。
-                return false; // 不在旧宽度裁掉后缀标记。
+                if (safe <= target.getWidth() || !measureTitle(safe - left - right)) return recover(); // 安全上限仍放不下就交还整排。
+                return Pass.WIDEN; // 完整横排可以扩宽时先申请窗口额度，避免绘制旧宽度上的半截标题。
             }
             if (titleTop + strip.getHeight() > appliedTop - gap) return recover(); // 迟到的高标记需按新的整排行高重留空间。
             if (dock != null && !positionSlot(width)) return recover(); // 真实点击框必须和整排画面一起通过当前行净空检查。
@@ -665,7 +698,7 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
                 if (dock == null || media) host.getOverlay().add(this); // 真实原槽由系统绘制，只有媒体仍需额外标题底色。
                 if (dock != null) report(2048, "组首原生昵称横排已定位到气泡内留白，点击和身份控件仍由 TIM 处理。"); // 诊断只描述实测位置，不代表已验证用户操作。
             } else if (dock == null || media) invalidateSelf(); // 不给纯原生标题制造额外重绘。
-            return true; // 真实槽继续原生绘制，无交互图形由画布入口核验。
+            return Pass.DRAW; // 真实槽继续原生绘制，无交互图形由画布入口核验。
         } catch (RuntimeException | LinkageError ignored) { // 不输出异常详情或控件内容。
             return stop(); // 失败时撤销已生效的布局调整。
         }
@@ -700,19 +733,19 @@ final class SenderHeader extends ShapeDrawable implements View.OnAttachStateChan
         }
     }
 
-    private boolean recover() { // 只重试当前绑定的临时留位或外槽回写，绝不延时跨行复用。
+    private Pass recover() { // 只重试当前绑定的临时留位或外槽回写，绝不延时跨行复用。
         if (recoveries >= 2 || !sameRow() || label(frame) != watched || !usable(watched)) return stop(); // 预算耗尽、归属变化或填充证据丢失时永久交还本轮。
         recoveries++; // 在撤销前计数，重排和离窗不能刷新额度。
         release(); // 只撤销仍等于本次写值的属性，宿主新内距留给下一轮做基线。
         report(512, "组首外槽或留位被更新，已交回原生布局，下一次预绘制将限次复核同一行。"); // 只记录触发条件，不提前报告修复成功。
-        return false; // 先让原生重新布局，下一次预绘制仍需逐项确认。
+        return Pass.RESTORED; // 先让原生重新布局，下一次预绘制仍需逐项确认。
     }
 
-    private boolean stop() { // 归属失效、绘制异常或有限恢复失败时停止接管。
+    private Pass stop() { // 归属失效、绘制异常或有限恢复失败时停止接管。
         boolean changed = nativeVisibility >= 0; // 只有改过布局才需要推迟本帧。
         restore(); // 关闭事件入口并交还控件。
         report(32, "组首昵称归属、绘制或留位未通过核验，已停止内绘并尝试恢复 TIM 布局。"); // 区分回退和等待异步填充。
-        return !changed; // 未写入属性时不阻塞正常绘制。
+        return changed ? Pass.RESTORED : Pass.DRAW; // 只有确实撤销过留位才交给外层申请窗口重排。
     }
 
     private static void undo(Runnable action) { // 每个恢复动作独立执行，避免一次异常中断其余清理。

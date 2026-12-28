@@ -30,6 +30,21 @@ final class AvatarBounds { // 所有坐标都相对列表，区间包含上边�
         return Math.max(Math.min(rowTop, groupTop), (long) groupBottom - height); // 短气泡优先对齐底边，空间不足时最多借到本行起点。
     }
 
+    static long railTop(boolean continued, int rowTop, int bubbleTop, int bottom, int visibleTop, int visibleBottom, int height) { // 已滚出首条时，当前第一行上边不是整组上边。
+        if (!continued || rowTop > visibleTop) return anchor(rowTop, bubbleTop, bottom, visibleTop, visibleBottom, height); // 真组首或有可见缺口时仍禁止侵入上一行。
+        int edge = Math.min(bottom, visibleBottom); // 中段贴可视底，真实尾部入屏后跟随气泡底。
+        if (height <= 0 || bottom <= bubbleTop || visibleTop >= edge) return HIDDEN; // 无效气泡或最后一像素已离开时撤销覆盖和热区。
+        return Math.max((long) Integer.MIN_VALUE, (long) edge - height); // 上半张可以裁到视口之外，不能把完整头像下推到下一组。
+    }
+
+    static boolean preferTail(boolean visibleSource, boolean activeSource, long gap) { // 决定何时把绘制责任从已离屏的原生组首移交可见中尾行。
+        return gap != 0 && !visibleSource && !activeSource; // 原生可精确到达、仍在可视范围或正在处理手势时先保留该来源。
+    }
+
+    static boolean sameWindowExit(boolean anchored, boolean sameSize, boolean shifted, boolean clipped, boolean translated, boolean fading) { // 同一窗口内的页面退场不一定触发失焦或 Activity 结束。
+        return anchored && sameSize && (fading || (shifted && (clipped || translated))); // 需要稳定参照和外层运动证据；普通纵向滚动、键盘重排及单独裁剪都不冻结。
+    }
+
     static long nearest(long target, int low, int high) { // 在原生头像仍能接收触摸的区间内选离目标最近的纵坐标。
         if (target == HIDDEN || low > high) return HIDDEN; // 保留无交集标志，空父槽也不能产生伪坐标。
         return Math.max(low, Math.min(target, high)); // 不要求完整落入视口，边缘露出的部分交给原生父级裁剪。

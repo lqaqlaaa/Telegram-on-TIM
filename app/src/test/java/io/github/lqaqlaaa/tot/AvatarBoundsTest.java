@@ -160,4 +160,45 @@ public class AvatarBoundsTest { // 所有输入均使用列表局部的整像素
         assertEquals(true, AvatarBounds.prefer(0, 9, false, true)); // 真实原生位置已经可达时进行交接。
         assertEquals(false, AvatarBounds.prefer(12, 9, true, false)); // 手势不允许更远的候选逆向抢占。
     }
+
+    @Test // 首行滚出后，中尾行仍使用可见组底，而不是以当前首个子项重建组顶。
+    public void visibleContinuationFollowsTailThroughLastPixel() { // 一个四十像素头像，列表只显示十至一百八十。
+        assertEquals(140L, AvatarBounds.railTop(true, -8, -3, 300, 10, 180, 40)); // 真实组尾还在屏外，先吸附可视底。
+        assertEquals(139L, AvatarBounds.railTop(true, -8, -3, 179, 10, 180, 40)); // 末条入屏一像素，头像同时上移一像素。
+        assertEquals(-15L, AvatarBounds.railTop(true, 5, 11, 25, 10, 180, 40)); // 只有短尾可见，不向下越过二十五去覆盖下一组。
+        assertEquals(-29L, AvatarBounds.railTop(true, -3, 2, 11, 10, 180, 40)); // 最后一像素仍在当前行内。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.railTop(true, -3, 2, 10, 10, 180, 40)); // 组尾与视口顶接触时删除热区。
+        assertEquals(11, AvatarBounds.coveredUntil(10, 11, -3, 12)); // 一像素可见也只需要一像素的本行触控范围。
+    }
+
+    @Test // 冷启动、未知前项和真实组首不能被误当成可向上裁出的连续段。
+    public void continuationCannotReachIntoVisibleGap() { // 只有明确上接且当前行已到视口上沿才放宽组顶。
+        assertEquals(30L, AvatarBounds.railTop(true, 30, 36, 52, 10, 180, 40)); // 下方另起的分段不能向上吃掉空隙。
+        assertEquals(5L, AvatarBounds.railTop(false, 5, 11, 25, 10, 180, 40)); // 真组首仍不得借用上一行。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.railTop(true, 3, 35, 35, 10, 180, 40)); // 真实气泡高度为零。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.railTop(true, 3, 5, 55, 10, 10, 40)); // 视口已折叠。
+        assertEquals(AvatarBounds.HIDDEN, AvatarBounds.railTop(true, 3, 5, 55, 10, 180, 0)); // 未测量的头像不能产生热区。
+        assertEquals((long) Integer.MIN_VALUE, AvatarBounds.railTop(true, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE + 1, Integer.MIN_VALUE, 100, 40)); // 纵坐标下溢不得反向投到列表末端。
+    }
+
+    @Test // 不等 RecyclerView 回收首行才寻找已交付的尾行。
+    public void handsOffBeforeHeadIsRecycledWithoutStealingGesture() { // 距离表示真控件到可见锚点的差距，未找到来源时为最大值。
+        assertEquals(true, AvatarBounds.preferTail(false, false, 120)); // 原行已完全离屏，应先找可见来源。
+        assertEquals(true, AvatarBounds.preferTail(false, false, Long.MAX_VALUE)); // 冷启动没有组首也要查中尾行。
+        assertEquals(false, AvatarBounds.preferTail(true, false, 15)); // 仍在视口内时优先真实来源。
+        assertEquals(false, AvatarBounds.preferTail(false, true, 120)); // 原生长按尚未结束时不主动切换。
+        assertEquals(false, AvatarBounds.preferTail(false, false, 0)); // 实际头像已经可达，不建立冗余代理。
+    }
+
+    @Test // 同窗侧滑及取消不依赖 Activity 是否失焦，普通滚动和尺寸变化照常计算。
+    public void protectsOnlyVerifiedWindowTransition() { // 与已有的结束和失焦判断分别验证。
+        assertEquals(true, AvatarBounds.sameWindowExit(true, true, true, true, false, false)); // 布局式侧滑，裁剪和横坐标一起变化。
+        assertEquals(true, AvatarBounds.sameWindowExit(true, true, true, false, true, false)); // 平移式退出，首帧甚至还未裁窄。
+        assertEquals(true, AvatarBounds.sameWindowExit(true, true, false, false, false, true)); // 只淡出的同窗页面也不能恢复原位。
+        assertEquals(false, AvatarBounds.sameWindowExit(false, true, true, true, true, true)); // 未建立静止参照时的入场动画不能冻结。
+        assertEquals(false, AvatarBounds.sameWindowExit(true, false, true, true, true, true)); // 尺寸变化不能套用旧视口。
+        assertEquals(false, AvatarBounds.sameWindowExit(true, true, false, true, false, false)); // 单独裁剪不代表退出。
+        assertEquals(false, AvatarBounds.sameWindowExit(true, true, true, false, false, false)); // 正常横向重排并无侧滑证据。
+        assertEquals(false, AvatarBounds.sameWindowExit(true, true, false, false, false, false)); // 侧滑取消后立即恢复实时布局。
+    }
 }

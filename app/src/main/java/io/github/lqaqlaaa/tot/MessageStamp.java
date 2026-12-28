@@ -15,6 +15,7 @@ import android.util.TypedValue; // 让系统按实际字体缩放换算时间字
 import android.view.View; // 在承担背景的控件上添加可撤销的覆盖图形。
 import android.view.ViewGroup; // 检查宿主是否已经固定了控件尺寸。
 import android.view.ViewParent; // 仅沿正文和媒体的本行父链核实归属与坐标。
+import android.view.ViewTreeObserver; // 从当前窗口接收预绘制和焦点回归，不替换宿主的焦点监听。
 import android.widget.Button; // 避开媒体中可见的标准操作按钮。
 import android.widget.ImageButton; // 图标按钮同样不能被时间圆底遮挡。
 import android.widget.ProgressBar; // 避开播放器进度、拖动条和加载控件。
@@ -22,16 +23,26 @@ import android.widget.TextView; // 仅使用标准控件的布局和内距接口
 import java.lang.ref.WeakReference; // 解绑句柄不应保活宿主视图或页面。
 import java.time.ZoneId; // 每次绑定重新获取设备本地时区。
 
-final class MessageStamp extends Drawable implements View.OnLayoutChangeListener, View.OnAttachStateChangeListener, Runnable { // 每次绑定单独持有图形，媒体离窗暂停，实际重绑由返回的句柄清理。
+final class MessageStamp extends Drawable implements View.OnLayoutChangeListener, View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener, ViewTreeObserver.OnWindowFocusChangeListener, Runnable { // 临时离窗暂停绘制，最终解绑才释放本次时间和监听。
     private static final Runnable NONE = () -> {}; // 未接管任何尺寸或监听器时也允许统一调用解绑。
     private static boolean reportedDraw; // 主线程只报告进程内第一次真正完成的时间绘制。
     private static boolean reportedSpace; // 空间不足单独去重，不记录每条消息的布局结果。
     private static boolean reportedMedia; // 仅提示首次图内及下方都无法安全放置，不输出位置和消息属性。
     private static boolean reportedFloat; // 独立浮框只在实际绘制后报告一次。
+    private static boolean reportedRepair; // 只在因覆盖层失联而重装的时间实际画出后提示一次。
+    private final WeakReference<View> root; // 固定原装饰行，不向新父控件借用旧消息的时间。
+    private final boolean hasBody; // 原先存在的正文失去归属时不能被误当作无正文的快速控件。
+    private final StampFit.Recovery recovery = new StampFit.Recovery(); // 只跟踪本次挂窗的状态变化和留位次数。
+    private ViewTreeObserver observer; // 始终从注册时的那棵树解除监听，离窗不持有窗口。
+    private boolean repairing; // 区分申请重新安装和画布真正接收时间的时刻。
+    private int placedTop, placedBottom; // 识别同尺寸气泡被宿主改回内距而未通知重新布局的情况。
     private final WeakReference<View> owner; // 追踪本次绑定的背景控件，不持有全局界面引用。
     private final WeakReference<TextView> source; // 正文可以是控件自身、任意后代或空。
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG); // 每个标记独享抗锯齿文字画笔。
     private final Paint pill; // 只为媒体创建半透明深色圆底画笔。
+    private static final int MEDIA_BACKGROUND = 0x66000000; // Telegram Android 的 ThemeColors.chat_mediaTimeBackground，图内及行下方共用。
+    private final int inkAlpha; // 记录官方主题或自选次级色自带的透明度。
+    private int overallAlpha = 255; // 对外仍报告整体透明度，不让转场恢复时二次折减原色。
     private final boolean reply; // 仅确认过的引用选择容器按子项实占空间排版，快速文字仍走原底带保护。
     private final boolean singleFace, sticker, outgoing; // 保护单表情和动画主体，发送侧窄框按物理右端对齐。
     private final int mediaEdge, mediaBottom; // 图内须保留完整侧距和视频控制带，不能挪用到图外。
@@ -43,13 +54,13 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
     private final Runnable refresh = this::place; // 保留同一个回调实例，重绑前可以移除尚未执行的任务。
     private String label; // 仅保留所选格式生成的显示串，解绑时释放。
     private boolean queued; // 合并同一次布局中父子控件的重复通知。
-    private int pendingRetries; // 正文未就绪时仍只补投两帧，不与媒体纠偏共享次数。
+    private int pendingRetries; // 文字本次挂窗只主动补两帧，之后仍响应真实布局和重新可见。
     private final Runnable afterFrame = () -> { // 动画回调早于本帧布局，不能在这里直接使用旧尺寸。
         queued = false; // 先释放本轮占位，让普通定位任务接替它。
         enqueue(); // 经控件消息队列等当前帧遍历结束后再检查布局，解绑后不会重新入队。
     };
-    private boolean adjusted; // 仅正文每次绑定最多改一次尺寸，媒体按独立的挂窗额度处理。
-    private static final int MAX_ROW_WRITES = 2; // 媒体首次留位后再允许一次纠偏；撤回、绘制和布局通知都不补充额度。
+    private static final int MAX_ROW_WRITES = 2; // 媒体常规两次，耗尽后仅真实恢复或一次外部重排可补一次。
+    private static final int ROW_LOCKED = MAX_ROW_WRITES + 1; // 宿主接管底距不是额度耗尽，不能被同窗恢复解锁。
     private int rowWrites, sampleChecks, transitionChecks; // 分别限制写底距、跨帧验证和等待入场动画的次数。
     private int sampleBottom = -1, samplePadding; // 记录候选槽底和原行内距，负槽底表示还没有稳定样本。
     private WeakReference<View> mounted; // 指向实际安装图形的控件，可能是气泡、媒体或本条消息行。
@@ -66,16 +77,19 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         if (target == null || right < 0 || bottom < 0 || Looper.myLooper() != Looper.getMainLooper()) return NONE; // 不能安全接管时不向其他线程或复用行投递绑定。
         MessageStamp stamp = null; // 便于注册中途失败时撤销已经完成的部分。
         try { // 时间换算或宿主控件不兼容时不得中断原生绑定。
-            String value = MessageClock.format(seconds, ZoneId.systemDefault(), Appearance.current().clock); // 每次绑定按当前设置和设备时区生成本地时间。
+            Appearance look = Appearance.current(); // 时间格式和底色来自同一份不可变设置快照。
+            String value = MessageClock.format(seconds, ZoneId.systemDefault(), look.clock); // 仅使用交付的消息时间，保留原四档格式及关闭档。
             if (value == null) return NONE; // 禁用档或无效时间不触发测量、布局监听及任何尺寸写入。
-            stamp = new MessageStamp(target, media ? null : body, value, outgoing, night, media, right, bottom); // 媒体不观察正文，也不依赖其他行的图形状态。
+            View row = target; // 行绑定先登记装饰，再交付时间，沿当前主体父链寻找实际归属。
+            while (row != null && !RowDecor.owns(row, target)) row = row.getParent() instanceof View parent ? parent : null; // 不认屏幕坐标相同的邻行或预览容器。
+            if (row == null) return NONE; // 缺少已登记的行时不能建立可恢复的时间标记。
+            stamp = new MessageStamp(row, target, media ? null : body, value, outgoing, look.fill(outgoing, night), media, right, bottom); // 传入与正文一致的选定底色，媒体独立用白字。
             if (stamp.fit == null) return NONE; // 非法测量结果不注册监听器。
             target.addOnLayoutChangeListener(stamp); // 覆盖首次测量和以后背景控件的尺寸变化。
-            if (media) { // 预绑定的表情可能在多帧以后才第一次挂到窗口。
-                target.addOnAttachStateChangeListener(stamp); // 离窗时取消投递，复用缓存行重新挂窗时重新定位。
-                if (!target.isAttachedToWindow()) return stamp; // 此时保留监听和清理句柄，不根据旧行尺寸提前画图。
-            }
-            if (!media && body != null && body != target) body.addOnLayoutChangeListener(stamp); // 后代独自移动或换行时也要更新位置。
+            target.addOnAttachStateChangeListener(stamp); // 文字、引用和图片均须识别列表缓存行的真实摘挂。
+            if (!media && body != null && body != target) body.addOnLayoutChangeListener(stamp); // 挂窗前先登记后代，避免预取行漏掉末行变化。
+            if (!target.isAttachedToWindow()) return stamp; // 预绑定阶段不往离窗队列投递，也不用上条消息留下的尺寸。
+            stamp.watch(target); // 已挂窗的独立换肤没有下一次挂接通知，立即观察当前窗口。
             if (target.isLaidOut() && !target.isInLayout() && !target.isLayoutRequested()) stamp.place(); // 只换肤而不重新布局时也能直接显示。
             else stamp.enqueue(); // 等当前绑定及父子布局结束再决定是否需要留行。
             return stamp; // 调用方在下一次绑定之前运行本实例即可清理。
@@ -85,7 +99,9 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         }
     }
 
-    private MessageStamp(View target, TextView body, String value, boolean outgoing, boolean night, boolean media, int right, int bottom) { // 按完整标签一次测量，图内与下方浮框使用相同字号。
+    private MessageStamp(View row, View target, TextView body, String value, boolean outgoing, int fill, boolean media, int right, int bottom) { // 按完整标签一次测量，图内与下方浮框使用相同字号。
+        root = new WeakReference<>(row); // 即使媒体暂时转入预览层，仍只认可最初登记的那一行。
+        hasBody = body != null; // 区分未提供标准正文与后续正文被移走。
         owner = new WeakReference<>(target); // 避免调用方长期保存句柄时反向持有控件。
         source = new WeakReference<>(body); // 不在清理句柄中强持有普通正文。
         reply = !media && body == null && MediaStyle.replyTarget(target); // 现有入口也会为空正文的快速文字调用，必须按已知引用外层区别处理。
@@ -99,9 +115,10 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         if (!Float.isFinite(size) || size <= 0f || size > View.MEASURED_SIZE_MASK) throw new IllegalArgumentException(); // 无效字号不能送入字形测量。
         ink.setTextSize(size); // 实际绘制与宽高计算共用同一画笔。
         ink.setTextAlign(Paint.Align.CENTER); // 在整数像素外框中心绘制，避免向右挤占预留。
-        ink.setColor(media ? Color.WHITE : HostPalette.ink(Appearance.current().fill(outgoing, night))); // 文字和引用按实际自定义底色选黑白，媒体仍为深底白字。
+        ink.setColor(media ? Color.WHITE : MessageClock.timeColor(outgoing, fill, HostPalette.ink(fill))); // 普通时间取独立主题键，媒体保留白字，不修改正文画笔。
+        inkAlpha = ink.getAlpha(); // 在任何转场修改之前冻结次级文字的原始透明通道。
         pill = media ? new Paint(Paint.ANTI_ALIAS_FLAG) : null; // 普通时间完全透明打底，不修改原背景。
-        if (pill != null) pill.setColor(0xA6000000); // 半透明黑底保证图片亮部也能看清白字。
+        if (pill != null) pill.setColor(MEDIA_BACKGROUND); // 媒体白字配经典官方半透明黑底。
         mediaEdge = right; // 视频和图片的通常上边留白均取侧边值，不把底部控制带复制到顶部。
         mediaBottom = bottom; // 保留调用方提供的完整视频安全带，不允许缩小控制区。
         growthLimit = Math.max(1, Math.round(32f * metrics.density)); // 行增高硬上限为三十二密度像素，超大字号也不例外。
@@ -134,18 +151,80 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         return view instanceof TextView && view.getId() == MediaAnchor.FACE_TEXT && "com.tencent.qqnt.aio.widget.AIOMsgTextView".equals(view.getClass().getName()); // 编号和完整类型同时吻合才可按表情本体处理。
     }
 
+    private void watch(View target) { // 只在已挂窗的目标上取得真实观察器，避免监听留在预绑定的临时树上。
+        if (observer != null || closed) return; // 同一窗口不重复登记，最终解绑后不再接收消息。
+        observer = target.getViewTreeObserver(); // 保存原观察器以便精确解除两种回调。
+        observer.addOnPreDrawListener(this); // 复核同尺寸返回、临时摘下及覆盖层失联，不主动驱动帧循环。
+        observer.addOnWindowFocusChangeListener(this); // 预览另开窗口时，返回未必重新布局或再次绑定。
+    }
+
+    private void unwatch() { // 真实离窗和最终解绑均须解除窗口观察。
+        ViewTreeObserver old = observer; // 不能在摘下时重新查询已经换掉的观察器。
+        observer = null; // 使快照中的迟到回调先失效。
+        if (old == null || !old.isAlive()) return; // 已销毁的树不再分发回调，也不能继续操作。
+        old.removeOnPreDrawListener(this); // 只删除本次时间的可见性观察。
+        old.removeOnWindowFocusChangeListener(this); // 避免旧窗口获焦时唤醒已回收的行。
+    }
+
+    private boolean visible(View target) { // 仅用界面状态辨认可见性和真实父链，不在逐帧路径反射消息对象。
+        if (!target.isAttachedToWindow() || target.getWindowVisibility() != View.VISIBLE || !target.isShown() || target.getAlpha() <= 0f) return false; // 预览可能只临时隐藏原图而没有离窗。
+        View row = root.get(); // 原行已回收或主体已被借去预览时不能使用旧时间。
+        if (row == null || !ChatRows.contains(row, target)) return false; // 临时断链等父链恢复后再验证绑定。
+        return !hasBody || ChatRows.contains(target, source.get()); // 只接受绑定时交付的同一正文或明确不需要正文的分支。
+    }
+
+    private boolean stale(View target) { // 检查已显示图形是否失去实际回调或局部位置，不把列表整体位移当成气泡缩放。
+        if (mounted == null) return false; // 空间不足而主动停画不是覆盖层丢失，不能逐帧重试。
+        View host = mounted.get(); // 独立时间可能画在原行而非图片本身。
+        Rect box = getBounds(); // 复用系统边界，不逐帧分配对象。
+        if (host == null || getCallback() == null || box.isEmpty()) return true; // 宿主清空覆盖层后弱引用仍可能指向存活的控件。
+        if (host != target) return false; // 行下方浮框在绘制时仍走完整槽位与按钮避让复核。
+        if (pill == null && (placedTop != target.getPaddingTop() || placedBottom != target.getPaddingBottom())) return true; // 同宽同高也可能已挤占原先的文字底带。
+        if (reply && !StampFit.replyFits(target.getPaddingBottom(), replyPadding(target, target.getWidth(), target.getHeight()))) return true; // 同宽引用的直属正文或末行变宽，预绘制和实际绘制都先避让。
+        return box.left != fit.x(target.getWidth()) + target.getScrollX() || box.top != fit.y(target.getHeight()) + target.getScrollY(); // 只关心实际绘制宿主的局部坐标。
+    }
+
+    @Override // 只响应自然发生的遍历，稳定帧不写内距、不重挂、不请求重绘。
+    public boolean onPreDraw() { // 即使同一个窗口内打开预览再返回也能识别原图恢复。
+        if (closed || observer == null) return true; // 表快照中已撤销的监听不能复活旧时间。
+        try { // 宿主自定义控件异常不得中断整页绘制。
+            View target = owner.get(); // 仅在本次回调内临时持有控件。
+            if (target == null) { // 窗口树可能比行内控件存活更久。
+                unwatch(); // 主体已回收时不让观察器长期保留失效句柄。
+                return true; // 永不取消宿主帧。
+            }
+            boolean shown = Appearance.current().clock != 4 && visible(target); // 用户关闭后不可通过重挂绕过开关。
+            boolean ready = shown && target.isLaidOut() && target.getWidth() > 0 && target.getHeight() > 0 && (pill == null ? !target.isLayoutRequested() : target.getMatrix().isIdentity()); // 文字等真实重测，媒体识别预览缩放复原。
+            if (ready && reply && mounted == null) ready = StampFit.replyFits(target.getPaddingBottom(), replyPadding(target, target.getWidth(), target.getHeight())); // 停画后同宽正文再缩短也能唤醒，不必等待外框重新布局。
+            if (recovery.observe(shown, ready, shown && stale(target))) enqueue(); // 只在显示条件变化时排一个布局外任务，连续丢失也不自旋。
+        } catch (RuntimeException | LinkageError ignored) { // 额外复核失败时仍保留原来的挂窗和布局入口。
+            unwatch(); // 不让不兼容的观察在后续每帧重复抛错。
+        }
+        return true; // 复核本身不阻塞滚动和图片转场。
+    }
+
+    @Override // 只观察焦点，不覆盖宿主自己的监听，也不让暂时失焦的可见行闪烁。
+    public void onWindowFocusChanged(boolean focused) { // 回到聊天窗口时即使局部位置和透明度完全未变也重新核验。
+        if (observer == null || closed) return; // 原窗口的过期通知不能给新绑定补充额度。
+        recovery.focus(focused); // 记录真实的失焦与回归，不用重复获焦当成重绑。
+        if (focused) enqueue(); // 核实同一行和实际几何之后才允许有限补偿。
+    }
+
     @Override // 监听器只合并通知，不在宿主布局调用栈内申请二次测量。
     public void onLayoutChange(View view, int left, int top, int right, int bottom, int oldLeft, int oldTop, int oldRight, int oldBottom) { // 父子坐标最终以背景控件为准。
-        if (pill != null) { // 媒体重新布局后不能继续使用旧的按钮位置和圆底边界。
-            if (closed || !view.isAttachedToWindow()) return; // 离窗期间不积累过期任务。
-            if (mounted != null && (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom)) setBounds(0, 0, 0, 0); // 主体、槽位或行移动时先停画旧位置，等统一定位。
-        }
-        enqueue(); // 延后至本轮父子位置都确定再查询末行或验证媒体安全角落。
+        if (closed || !view.isAttachedToWindow()) return; // 离窗时不积压过期定位，重挂会主动复核。
+        enqueue(); // 只重算局部位置，不因列表整体平移把本帧有效的时间边界清零。
     }
 
     @Override // 首次挂窗和列表缓存行重新上屏都需要定位，未发生重绑也不能丢时间。
-    public void onViewAttachedToWindow(View view) { // 只为媒体目标注册这个回调。
-        if (closed || view != owner.get()) return; // 过期绑定不能对复用行重新投递。
+    public void onViewAttachedToWindow(View view) { // 文字和媒体的缓存行均可能在完全相同的位置重挂。
+        if (closed || view != owner.get()) return; // 旧绑定不得唤醒新一轮。
+        try { // 窗口观察是额外保障，登记失败不应阻止常规定位。
+            watch(view); // 重新订阅实际窗口，不沿用上次的观察器。
+        } catch (RuntimeException | LinkageError ignored) { // 隔离特殊窗口已销毁时的登记失败。
+            unwatch(); // 清理可能只完成了一半的监听。
+        }
+        pendingRetries = 0; // 仅真实挂窗补充文字短重试，不因自身重排刷新。
         rowWrites = 0; // 只有真正重新挂窗才允许新一轮留位，不能由自己的重排恢复额度。
         sampleChecks = 0; // 新窗口可以重新确认媒体尺寸。
         transitionChecks = 0; // 新的入场动画独立获得有限的延时复核机会。
@@ -156,10 +235,12 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
     @Override // 临时离窗不同于重绑，仍保留同一绑定的布局监听。
     public void onViewDetachedFromWindow(View view) { // 只撤掉本次注册的任务和覆盖图形。
         if (closed || view != owner.get()) return; // 忽略旧实例或已被最终清理的回调。
-        cancel(view); // 释放队列占位，避免下次上屏因旧任务未执行而无法定位。
+        unwatch(); // 先断开原窗口通知，防止回收期间收到旧树的焦点事件。
+        recovery.detached(); // 下次挂窗独立观察，已保留的正文尺寸仍由同一绑定负责归还。
+        cancel(view); // 同时取消普通定位和延时复核，释放队列占位。
         try { // 离窗时不让独立行底距和覆盖层遗留给复用缓存。
             try { // 覆盖层异常时也须释放额外的行监听和底距。
-                hide(); // 从上次真实安装的图层移除，而非默认从媒体移除。
+                hide(); // 从气泡、媒体或独立行的实际安装层撤下，不清空其他图形。
             } finally { // 归还本轮已写尺寸，不在离窗期间安排重试。
                 releaseRow(); // 丢弃候选几何并解除本次浮框与原行的关联。
             }
@@ -176,11 +257,11 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
 
     private void enqueue() { // 同一帧至多保留一份尚未处理的定位请求。
         View target = owner.get(); // 从弱引用取得当前仍存活的背景控件。
-        if (target != null && !closed && !queued && (pill == null || target.isAttachedToWindow())) queued = target.post(refresh); // 媒体在下一次挂窗时重新调度，不给离窗缓存行积压任务。
+        if (target != null && !closed && !queued && target.isAttachedToWindow()) queued = target.post(refresh); // 文字和媒体都不把工作积压到离窗缓存行。
     }
 
-    private void defer(View target) { // 仅由有次数上限的待布局分支和一次性留位分支调用。
-        if (closed || queued) return; // 已解绑或已有定位任务时不再投递第二份。
+    private void defer(View target) { // 只由有上限的待布局、留位或撤回分支发起下一帧复核。
+        if (closed || queued || !target.isAttachedToWindow()) return; // 迟到任务不能给已经离窗或换绑的目标重新排队。
         queued = true; // 等待帧期间合并父子控件的布局通知。
         target.postOnAnimation(afterFrame); // 下一帧通过消息队列复查，即使布局前后尺寸相同也有定位机会。
     }
@@ -208,26 +289,58 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
     private boolean resized() { // 正文留位失败或尚未完成重测时，检查是否真的改过尺寸。
         return oldMinimum >= 0 || oldBottom >= 0; // 媒体走独立的撤回逻辑，不因临时零尺寸关闭整次绑定。
     }
+    private void releaseText(View target) { // 暂时重测失败与最终解绑共用，前者不能销毁仍有效的行监听。
+        int bottom = oldBottom, minimum = oldMinimum; // 先冻结本次接管过的两个原值。
+        oldMinimum = oldBottom = -1; // 在可能重入的宿主调用前解除占用，避免重复撤回。
+        originalBody = 0; // 下次真实留位须从当时的正文高度重新取样。
+        try { // 不覆盖宿主后来接管的内距。
+            if (bottom >= 0 && target.getPaddingBottom() == writtenBottom) pad(target, bottom); // 只还原本次写入的绝对底距，保留昵称最新的上内距。
+        } finally { // 内距回退异常也要尝试归还最小宽度。
+            if (minimum >= 0 && target.getMinimumWidth() == fit.minWidth) target.setMinimumWidth(minimum); // 昵称或宿主已接管宽度时不改动。
+        }
+    }
+
     private void place() { // 首次放置和后续重定位共用同一组安全检查。
         queued = false; // 本次任务已经开始，允许下次真实布局发出通知。
         View target = owner.get(); // 不在异步回调中捕获宿主视图的强引用。
         if (closed || target == null) return; // 复用前已经解绑的任务不得再添加图形。
         try { // 保护延迟执行路径，异常时一并清除尺寸和监听器。
+            if (!target.isAttachedToWindow()) return; // 真实离窗时监听已负责清理，不在迟到任务里复挂。
+            if (Appearance.current().clock == 4) { // 已有气泡在设置关闭后也不得被预览返回逻辑重新点亮。
+                run(); // 用户明确关闭时彻底撤回时间和留位，新绑定仍由原开关决定。
+                return; // 不再处理当前轮几何。
+            }
+            if (!visible(target)) { // 暂时不可见或被借到预览层时保留原消息的恢复入口。
+                recovery.observe(false, false, false); // 即使返回时尺寸未变也须重新检查。
+                hide(); // 保留同一行已确认的空间，避免预览期间列表高度跳变。
+                return; // 隐藏状态不消耗短重试和留位次数。
+            }
+            View row = root.get(); // 只在真实定位任务中核实动态消息身份，不在稳定绘制帧中反射。
+            if (row == null || !ChatRows.live(row, target) || closed) { // 同一控件换项、持有者失效或查询期间重绑均拒绝复挂。
+                hide(); // 只撤掉旧图形，绝不在新行上写入旧尺寸。
+                return; // 后续归属由整行装饰的重新绑定决定。
+            }
             int width = target.getWidth(); // 读取当前实际宽度，布局未完成时不据此留位。
             int height = target.getHeight(); // 包含首次留行后父控件实际接受的高度。
-            if (pill != null && !target.isAttachedToWindow()) return; // 离窗后迟到的任务不得重新添加旧图形。
             if (!target.isLaidOut() || target.isInLayout() || (pill == null && target.isLayoutRequested()) || width <= 0 || height <= 0) { // 动画媒体可能持续请求下一帧，已有实际尺寸即可使用；普通正文仍等布局稳定。
                 if (pill != null) { // 媒体第一帧或缩放中可能短暂没有有效尺寸。
                     if (!retryMedia(target, true) && rowRef != null) releaseRow(); // 有界等待结束后清掉额外监听，保留主体真实布局入口。
                     return; // 不能让正文超时分支永久关闭此媒体的重新定位。
                 }
+                recovery.observe(true, false, false); // 记录未就绪，哪怕最终外框尺寸不变也能由预绘制唤醒。
                 if (pendingRetries < 2) { // 即使一直未就绪也不建立永久逐帧循环。
                     pendingRetries++; // 先扣除一次机会，不消耗独立的尺寸调整额度。
                     defer(target); // 跨帧重试，避免同一轮消息队列反复空转。
                 } else if (resized()) { // 申请空间却始终没有可靠几何时归还原始尺寸。
-                    run(); // 用原解绑逻辑只还原仍属于本次标记的宽度和底距。
+                    hide(); // 旧位置已无法保证安全，先停画本次时间。
+                    releaseText(target); // 仅撤销尺寸，不把暂时未完成的重测当成最终解绑。
                 }
-                return; // 未改尺寸的标记仍能响应后续真实布局，不再自行补投。
+                return; // 等待实际布局或预绘制就绪，不再自行补投。
+            }
+            if (!resized() && oldRowBottom < 0 && !target.isLayoutRequested() && recovery.stable(width, height, target.getPaddingTop(), rowWrites == MAX_ROW_WRITES || sampleChecks >= 8 || transitionChecks >= 7)) { // 不用本次留位造成的尺寸或尚未落定的布局刷新额度。
+                if (rowWrites == MAX_ROW_WRITES) rowWrites--; // 只给媒体一次新申请，宿主明确接管的行仍锁定。
+                sampleChecks = transitionChecks = 0; // 真实返回或一次稳定纠偏后重新核对动画和媒体取样。
+                sampleBottom = -1; // 预览前的槽底不能冒充返回后的首个可靠样本。
             }
             if (pill != null) { // 媒体只在可靠的本行空间内展示，允许尺寸适配完成后重新申请一次。
                 if (!placeMedia(target, width, height)) { // 图内和独立框都没有安全位置，且没有安排后续复核。
@@ -245,10 +358,16 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
                 return; // 独立浮框不会进入正文的最小宽度和内距分支。
             }
             int desired = reply ? replyPadding(target, width, height) : fit.rowBottom; // 引用按实际占用求最低底距，普通正文保留原独立行要求。
-            boolean free = fit.inside(width, height, target.getPaddingTop()) && (reply ? desired >= 0 && desired == target.getPaddingBottom() : clear(target, source.get(), width, height)); // 先保昵称和外边界，再验证对应内容是否会被遮挡。
+            boolean free = fit.inside(width, height, target.getPaddingTop()) && (reply ? StampFit.replyFits(target.getPaddingBottom(), desired) : clear(target, source.get(), width, height)); // 定位与绘制复用同一引用净空判定。
             if (!free) { // 正文和时间不可重叠，不以缩小正文的方式换空间。
                 hide(); // 若窗口变窄则先撤回旧位置的时间。
-                if (!adjusted && (!reply || desired > target.getPaddingBottom())) { // 引用只在已有可用宽度且确有底部差额时允许申请一次补齐。
+                if (reply && interacting(target)) return; // 临时按压或选中只暂停绘制，不撤留位、不争夺尺寸。
+                if (resized()) { // 重测不安全时先恢复原尺寸，再用下一帧的实际几何决定是否纠偏。
+                    releaseText(target); // 绝不在自己的旧底距上追加高度。
+                    defer(target); // 即使撤回未改变控件尺寸也检查一次，写入次数由本轮额度限制。
+                    return; // 本帧不再次使用撤回前的测量结果。
+                }
+                if (!reply || desired > target.getPaddingBottom()) { // 引用只在有明确差额时申请缺少的空间。
                     reserve(target, width, desired); // 不重复添加已有空白，普通短句继续使用原测量保护。
                     if (resized()) { // 只在实际发起过尺寸调整后等待重测。
                         defer(target); // 即使父级保持原尺寸，也要核实一次最终可用空间。
@@ -259,8 +378,7 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
                     reportedSpace = true; // 先标记，避免重复报告后续行或重入回调。
                     report("气泡时间标记空间不足，已跳过绘制以免遮挡内容。"); // 只解释跳过原因，不含时刻、内容或身份。
                 }
-                if (resized()) run(); // 重测仍放不下或挤压正文时立即撤销本次时间尺寸和回调，避免反复留位。
-                return; // 从未改动尺寸的标记仍可等待将来空间恢复。
+                return; // 位置不足先保正文，后续真实布局、重挂和窗口恢复仍可重新定位。
             }
             show(target, fit.x(width), fit.y(height), fit.width, fit.height); // 正文及引用共用原有物理右下角，避免方向镜像。
         } catch (RuntimeException | LinkageError ignored) { // 自定义控件不兼容时不将错误抛回主线程。
@@ -269,14 +387,19 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
     }
 
     private void show(View host, int left, int top, int width, int height) { // 仅操作本实例的覆盖图形，不增加会截获触摸的子视图。
-        if (mounted != null && mounted.get() != host) hide(); // 在图内与行内切换时先从旧覆盖层精确移除。
+        if (closed || !host.isAttachedToWindow()) return; // 清理或重排期间离窗的宿主不得接收旧时间。
+        if (mounted != null && getCallback() == null) repairing = true; // 弱挂载凭据仍在但实际画布回调已被宿主清空。
+        if (mounted != null && (mounted.get() != host || getCallback() == null)) hide(); // 切换宿主或失联时精确移除本实例，不能只调用失效的 invalidateSelf。
+        placedTop = host.getPaddingTop(); // 保存当前真实顶部占用，识别同尺寸的昵称后写。
+        placedBottom = host.getPaddingBottom(); // 保存实际底带，不能只依赖预期留位值。
         int x = left + host.getScrollX(); // 将水平可视位置换算到实际绘制宿主。
         int y = top + host.getScrollY(); // 纵向也只补偿实际宿主的滚动。
         setBounds(x, y, x + width, y + height); // 以完整字形和圆底设置绘制范围。
         if (mounted == null) { // 避免重复加入同一覆盖层。
             mounted = new WeakReference<>(host); // 先登记实际归属，即使宿主添加中途失败也能回收。
             host.getOverlay().add(this); // 独立图形不接管图片、表情和播放控件的点击。
-        } else invalidateSelf(); // 已在正确覆盖层时仅重绘。
+        } else invalidateSelf(); // 原层仍有效也显式重绘，修复窗口返回时相同边界没有触发失效的情形。
+        if (getCallback() != null) recovery.mounted(); // 补挂获得真实回调后立即允许识别下一次失联，不等中间健康帧。
     }
 
     private boolean placeMedia(View target, int width, int height) { // 大图保留安全右下角；过小、表情或有控件遮挡时优先使用图外独立框。
@@ -363,8 +486,8 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         if (slot != null && slot != owner.get()) slot.removeOnLayoutChangeListener(this); // 主体自身的原始监听由最终解绑单独处理。
         if (oldRowBottom >= 0) { // 只对确实写过行内距的绑定验证恢复所有权。
             if (row != null && row.getPaddingBottom() == writtenRowBottom) pad(row, oldRowBottom); // 仍是本轮写入值才归还，禁止覆盖宿主后写的内距。
-            else rowWrites = MAX_ROW_WRITES; // 宿主已接管或原行消失，不再尝试争夺该行空间。
-            if (row != null && row.getPaddingBottom() != oldRowBottom) rowWrites = MAX_ROW_WRITES; // 自定义容器未接受还原时也不能在残留值上继续加高。
+            else rowWrites = ROW_LOCKED; // 宿主已接管或原行消失，不再尝试争夺该行空间。
+            if (row != null && row.getPaddingBottom() != oldRowBottom) rowWrites = ROW_LOCKED; // 自定义容器未接受还原时也不能在残留值上继续加高。
         }
         oldRowBottom = -1; // 解除本次占用，不重置已经消耗的写入额度。
         sampleBottom = -1; // 刚归还的节点还可能等待重排，不能直接接受旧样本。
@@ -392,8 +515,12 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         return false; // 与候选时间相交的分支未发现待保护的控件。
     }
 
+    private static boolean interacting(View target) { // 引用排版和停画统一保护宿主的交互反馈。
+        return target.isSelected() || target.isActivated() || target.isPressed() || !target.isEnabled(); // 不把交互期间暂时不可排版当成留位失败。
+    }
+
     private int replyPadding(View target, int width, int height) { // 只考察已核验引用容器的直属 UI 边界，不进入引用卡读取原文。
-        if (!(target instanceof ViewGroup group) || width < fit.minWidth || target.isSelected() || target.isActivated() || target.isPressed() || !target.isEnabled()) return -1; // 选择反馈、过窄引用均不应触发扩容。
+        if (!(target instanceof ViewGroup group) || width < fit.minWidth || interacting(target)) return -1; // 选择反馈、过窄引用均不应触发扩容。
         int padding = target.getPaddingBottom(); // 原内距已经包含本行的分组间隔，不能重复加上。
         if (resized() && StampFit.bodyHeight(height, target.getPaddingTop(), padding) < originalBody) return -1; // 父级拒绝或只接受部分增高时撤回，绝不以挤压原文腾出位置。
         int occupied = 0; // 记录时间列下方真正需要避让的最深子项边缘。
@@ -437,21 +564,23 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         return fit.clearsLine(width, height, right, dy + layout.getLineTop(last), lastBottom, separate); // 在已核实的正文范围内判断末行与时间是否冲突。
     }
 
-    private void reserve(View target, int width, int desired) { // 在布局栈外一次写完实际缺失的尺寸。
-        adjusted = true; // 先关闭调整入口，即使宿主重入或拒绝新尺寸也不反复申请布局。
+    private void reserve(View target, int width, int desired) { // 在布局栈外按有限额度补齐实际缺失的尺寸。
         ViewGroup.LayoutParams params = target.getLayoutParams(); // 只读既有宽高限制，不修改父容器的布局参数。
         boolean narrow = width < fit.minWidth; // 极短句只扩至能放下时间，不按正文长度无限增宽。
         boolean shallow = target.getPaddingBottom() < desired; // 引用只补差额，普通正文仍按原有独立行门槛。
         if (reply && (narrow || !shallow || params == null || params.height != ViewGroup.LayoutParams.WRAP_CONTENT)) return; // 引用不设固定宽高，也不动父级已约束高度的选择容器。
         if (params != null && ((narrow && params.width > 0) || (shallow && params.height > 0))) return; // 不挤压明确固定尺寸的内容来换取显示时间。
-        originalBody = StampFit.bodyHeight(target.getHeight(), target.getPaddingTop(), target.getPaddingBottom()); // 抬高最低宽度或增加底距之前先冻结有效正文高度。
-        if (originalBody == 0) return; // 原本就没有可用正文空间时不再增加任何时间尺寸。
-        if (narrow && target.getMinimumWidth() < fit.minWidth) { // 现有最小宽度更高时保持宿主限制。
+        boolean widen = narrow && target.getMinimumWidth() < fit.minWidth; // 保留已有的更高宽度下限。
+        if (!widen && !shallow) return; // 没有真实写入需求时不消耗留位额度。
+        int before = StampFit.bodyHeight(target.getHeight(), target.getPaddingTop(), target.getPaddingBottom()); // 在任何修改前冻结可用正文高度。
+        if (before == 0 || !recovery.claimText()) return; // 不可用几何不写，初次加高和纠偏后不再循环请求布局。
+        originalBody = before; // 仅为实际发起的重测保存基线。
+        if (widen) { // 只抬高不足以容纳完整时间的宽度下限。
             oldMinimum = target.getMinimumWidth(); // 记下昵称适配完成后的宽度下限。
             ChatRows.width(target, fit.minWidth); // 只在即将实际提高宽度下限时登记计划值，供昵称与时间协调恢复。
             target.setMinimumWidth(fit.minWidth); // 使用通用最小宽度，不覆盖文字控件原有的字符数模式。
         }
-        if (shallow) { // 只有真正缺失底部空间时才触发内距变化。
+        if (shallow && !closed) { // 改宽度期间若同步重绑，不得再写旧时间底距。
             oldBottom = target.getPaddingBottom(); // 记录进入本次时间适配之前的底部内距。
             writtenBottom = desired; // 在调用宿主前记录计划值，异常清理也只回退本次写入。
             pad(target, writtenBottom); // 保留其他三侧与内距方向，仅补齐本次缺少的部分。
@@ -477,45 +606,57 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         label = ""; // 生命周期结束后不在句柄中保留显示值。
         View target = owner.get(); // 取出仍存活的背景控件以便解除监听。
         TextView body = source.get(); // 单独处理曾经注册过的后代正文。
-        if (target != null) cancel(target); // 先撤掉普通与延时任务，避免后续宿主图层清理异常留下待执行回调。
-        try { // 即便媒体已经移出行根，也先撤回仍在行上的独立时间。
-            hide(); // 移除本次真正注册的图形。
-        } finally { // 图层撤销异常也须尝试归还本行空间。
-            if (rowRef != null) releaseRow(); // 沿绑定快照移除两处外层监听和行内距。
-        }
-        owner.clear(); // 图层和原槽已解除，释放主体索引。
-        source.clear(); // 清除句柄的正文索引。
-        if (body != null && body != target) body.removeOnLayoutChangeListener(this); // 正文与背景相同时仅由下方移除一次。
-        if (target == null) return; // 背景已经回收时没有待还原的宿主尺寸。
-        target.removeOnLayoutChangeListener(this); // 恢复尺寸前先断开监听，防止触发旧逻辑。
-        if (pill != null) target.removeOnAttachStateChangeListener(this); // 重绑后旧媒体不能在下次挂窗时重新出现。
-        try { // 只还原仍然等于本轮写入值的下内距。
-            if (oldBottom >= 0 && target.getPaddingBottom() == writtenBottom) pad(target, oldBottom); // 只撤回仍符合实际写入值的底距，包括引用的部分补差。
-        } finally { // 即便自定义控件拒绝内距恢复也继续检查最小宽度。
-            if (oldMinimum >= 0 && target.getMinimumWidth() == fit.minWidth) target.setMinimumWidth(oldMinimum); // 撤销短句宽度下限，避免复用行沿用旧宽度。
+        unwatch(); // 从本次真实注册的窗口解除两类回调，旧树不得再触发恢复。
+        if (target != null) cancel(target); // 先撤掉普通与延时任务，避免图层清理异常留下待执行回调。
+        try { // 覆盖层和行底距即使分别失败也要继续清理原正文。
+            try { // 即便媒体已经移出行根，也要先撤回仍在行上的独立时间。
+                hide(); // 只移除本次真正注册的图形。
+            } finally { // 图层撤销异常也须尝试归还本行空间。
+                if (rowRef != null) releaseRow(); // 沿绑定快照移除额外监听和行内距。
+            }
+        } finally { // 所有分支都解除原行和主体的挂窗、布局关联。
+            root.clear(); // 不允许外部保留的旧句柄追踪下一条消息。
+            owner.clear(); // 图层和原槽已解除，释放主体索引。
+            source.clear(); // 清除句柄的正文索引。
+            if (body != null && body != target) body.removeOnLayoutChangeListener(this); // 正文与背景相同时仅由下方移除一次。
+            if (target != null) { // 只有仍存活的原控件需要移除监听和归还尺寸。
+                target.removeOnLayoutChangeListener(this); // 恢复尺寸前先断开监听，防止触发旧逻辑。
+                target.removeOnAttachStateChangeListener(this); // 文字和媒体都不能在换绑后被旧监听重新挂回。
+                if (resized()) releaseText(target); // 只归还当前仍由本次留位占用的正文尺寸。
+            }
         }
     }
 
     @Override // 在目标覆盖层上用现成的边界和画笔绘制。
     public void draw(Canvas canvas) { // 绘制时不分配时间串；图内复查按钮，独立浮框复查本行真实位置。
         Rect box = getBounds(); // 直接复用系统提供的图形边界。
-        if (closed || box.isEmpty()) return; // 不绘制已解绑或尚未完成定位的时间。
-        if (pill != null) { // 只有媒体需要深色圆角底。
-            View target = owner.get(); // 只在绘制媒体时临时获取目标，不持有窗口。
-            if (target == null || !target.isAttachedToWindow() || mounted == null) return; // 离窗或失去安装凭证时不显示旧时间。
-            try { // 控件可见性可能在没有外框尺寸变化时发生改变。
+        if (closed || box.isEmpty() || mounted == null || Appearance.current().clock == 4) return; // 关闭、解绑或尚未定位的时间不进入画布。
+        View target = owner.get(); // 文字与图片绘制都要核对原目标，不能只相信弱挂载记录。
+        try { // 宿主自绘控件异常时不影响其余内容。
+            if (target == null || !visible(target) || !RowDecor.owns(root.get(), target)) return; // 离窗、换行或失去原正文时立即停止旧图形绘制。
+            if (stale(target)) { // 复核同一局部位置能否继续显示，列表整体平移时坐标仍然有效。
+                enqueue(); // 在绘制栈外重新验证归属和布局。
+                return; // 过期坐标不得覆盖当前内容。
+            }
+            if (pill != null) { // 只有媒体需要核实按钮和独立槽位。
                 boolean floating = mounted.get() != target; // 以真实图层区分本行独立框和图内时间。
                 if (floating ? !below(target, true) : target instanceof ViewGroup group && blocked(group, box.left, box.top, box.width(), box.height(), 0)) { // 同级控件遮挡或旧坐标过期时先保消息。
                     enqueue(); // 在绘制栈外重新定位或归还不再可用的空间。
                     return; // 本帧不在消息或按钮上绘制旧时间。
                 }
-            } catch (RuntimeException | LinkageError ignored) { // 自绘控件无法给出可靠交互边界时不干扰宿主渲染。
-                return; // 本次跳过，不向日志写入控件或显示内容。
             }
+        } catch (RuntimeException | LinkageError ignored) { // 自绘控件无法给出可靠交互边界时不干扰宿主渲染。
+            return; // 本次跳过，不向日志写入控件或显示内容。
+        }
+        if (pill != null) { // 仅媒体保留原先深底白字的安全对比。
             float radius = box.height() / 2f; // 图内与行内保持相同的全高圆角底板。
             canvas.drawRoundRect(box.left, box.top, box.right, box.bottom, radius, radius, pill); // 深底仅限于实际时间范围内。
         }
         canvas.drawText(label, box.exactCenterX(), box.top + baseline, ink); // 使用绑定时测得的完整时间和基线，不截断秒或上下午。
+        if (repairing && !reportedRepair) { // 以实际画布调用而非覆盖层添加回执作为修复提示依据。
+            reportedRepair = true; // 进程内只提示一次，不附带消息或具体时刻。
+            report("时间覆盖层被移除后，已在核对原行归属后重新绘制。"); // 区分首次绘制和清层后的恢复。
+        }
         if (pill != null && !reportedFloat && mounted != null && mounted.get() != owner.get()) { // 行层浮框要在真实绘制后才标记成功。
             reportedFloat = true; // 一次进程只记录首次成功，不逐行记录。
             report("媒体时间已在消息下方独立绘制。"); // 不附加聊天内容、时间或行坐标。
@@ -533,16 +674,17 @@ final class MessageStamp extends Drawable implements View.OnLayoutChangeListener
         }
     }
 
-    @Override // 按系统传入的整体透明度同步更新两支画笔。
+    @Override // 整体透明度只与原始颜色相乘一次，主题半透明通道不会被覆盖。
     public void setAlpha(int alpha) { // 媒体圆底额外保留原有半透明比例。
-        ink.setAlpha(alpha); // 文字应用外部指定的透明度。
-        if (pill != null) pill.setAlpha(166 * alpha / 255); // 圆底最大透明通道维持十六进制 A6。
+        overallAlpha = Math.max(0, Math.min(alpha, 255)); // 外部动画异常数值也不能超出通道范围。
+        ink.setAlpha(MessageClock.scaledAlpha(inkAlpha, overallAlpha)); // 从原始字色恢复，不把上帧透明度再次乘入。
+        if (pill != null) pill.setAlpha(MessageClock.scaledAlpha(MEDIA_BACKGROUND >>> 24, overallAlpha)); // 按官方原始 66 通道折算，淡入恢复时不叠乘也不退回旧底色。
         invalidateSelf(); // 只刷新本图形，不请求重新测量。
     }
 
     @Override // 向系统返回当前整体透明度。
-    public int getAlpha() { // 文字画笔保存未经底板折减的值。
-        return ink.getAlpha(); // 避免系统复原透明度时误用圆底比例。
+    public int getAlpha() { // 主题字色透明度和媒体底色不是图形整体透明度。
+        return overallAlpha; // 系统保存再恢复时不会重复折减主题色。
     }
 
     @Override // 将外部滤镜限制在本实例内部。

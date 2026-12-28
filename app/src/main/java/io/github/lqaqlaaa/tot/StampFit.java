@@ -1,6 +1,6 @@
 package io.github.lqaqlaaa.tot; // 让绘制端与普通 JVM 测试共享同一套像素判定。
 
-final class StampFit { // 只保存一次测量的距离，不依赖视图、文字内容或时间值。
+final class StampFit { // 提供排版几何和恢复条件判定，不依赖视图、文字内容或时间值。
     final int width; // 时间图形的完整宽度，媒体模式已计入圆底左右留白。
     final int height; // 时间图形的完整高度，包含上下字形空间。
     final int minWidth; // 独立时间行所需的最小控件宽度，不把正文宽度叠加进来。
@@ -17,6 +17,66 @@ final class StampFit { // 只保存一次测量的距离，不依赖视图、文
         fromBottom = bottom + height; // 底部预留包括调用方指定的气泡外间距。
         minWidth = left + fromRight; // 给极短正文留下完整的时间行及两侧内距。
         rowBottom = fromBottom + gapY; // 正文下边至时间上边额外留出一段净空。
+    }
+
+    static final class Recovery { // 一个时间标记独占，记录实际显示条件的变化，不持有窗口和消息。
+        private boolean visible, ready, missing; // 分别记住上次是否可见、测量就绪和已装图形失联，避免重复修复同一状态。
+        private int writes, repairs; // 分开限制留位次数和两次健康采样之间的连续清层补挂。
+        private int width, height, top; // 只比较未叠加时间尺寸时的几何，避免把自己的增高当作外部变化。
+        private boolean blurred, returning, corrected, pending; // 预览回归与迟到重排分开，重排纠偏每次挂窗最多一次。
+
+        boolean observe(boolean shown, boolean settled, boolean lost) { // 来自自然预绘制或定位失败的快照，隐藏期间不相信旧布局和旧回调。
+            boolean changed = shown != visible || shown && (settled && !ready || lost && !missing); // 离开时停画，返回、布局恢复或回调首次丢失时复核。
+            if (visible && !shown) returning = true; // 只记录从可见到隐藏，须在重新可见且归属通过后才可消费。
+            if (!shown || !lost) repairs = 0; // 自然遍历已见正常图层或离开画面，结束上一串连续清层。
+            if (shown && !settled && writes >= 2) pending = true; // 两次留位后仍有未决重测，等到布局真正稳定再纠偏。
+            visible = shown; // 同一窗口中预览进出也能形成一次新的可见边沿。
+            ready = shown && settled; // 真实重测完成可唤醒已耗尽短重试的正文，不要求控件边界改变。
+            missing = shown && lost; // 覆盖层持续不可用只报一次，恢复后再丢失仍可重新识别。
+            return changed; // 稳态滚动不请求新帧，也不据此断定可以绘制。
+        }
+
+        void mounted() { // 仅在覆盖层已交还真实绘制回调时确认本次补挂。
+            if (!missing || repairs >= 2) return; // 宿主每帧清层时停止互抢，正常采样或重新可见后再恢复。
+            repairs++; // 仅为连续失联计数，不消耗正文尺寸额度。
+            missing = false; // 立即复位，不要求下一次清层之前先经过正常预绘制。
+        }
+
+        void focus(boolean focused) { // 同窗切换或预览窗口返回可能不改变布局。
+            if (focused && blurred) returning = true; // 只有真实失焦再获焦才给一次回归机会。
+            blurred = !focused; // 连续获焦通知不能反复补充额度。
+        }
+
+        boolean stable(int w, int h, int inset, boolean mediaExhausted) { // 由当前行通过归属及重测检查后调用，不接受本次时间仍占用的几何。
+            if (w <= 0 || inset < 0 || h <= inset) return false; // 空槽和无正文高度的临时测量不能消费恢复机会。
+            boolean moved = width > 0 && (width != w || height != h || top != inset); // 昵称留白或控件实宽高有变化，列表整体平移不算。
+            width = w; // 以下一次不含时间留位的实际宽度为比较基准。
+            height = h; // 记录当前未加高的真实高度。
+            top = inset; // 单独识别外框不变的昵称重排。
+            boolean retry = !corrected && (moved || pending) && (writes >= 2 || mediaExhausted); // 反复切换两种尺寸也只允许一次额外纠偏。
+            pending = false; // 同一段未决布局只交付一次。
+            if (!returning && !retry) return false; // 仅布局回调、清层或原样重测不得重新开启尺寸申请。
+            if (!returning) corrected = true; // 预览进出不消耗潜在的迟到尺寸纠偏。
+            returning = false; // 可见与焦点同时恢复也只给一次机会，不累积。
+            if (writes >= 2) writes = 1; // 只恢复一次真实留位，禁止重新发满两次。
+            return true; // 媒体调用方另行检查宿主是否已接管行底距。
+        }
+
+        boolean claimText() { // 只有实际准备改宽度下限或下内距时才调用。
+            if (writes >= 2) return false; // 常规两次用尽后，必须先由稳定几何或预览回归核准补偿。
+            writes++; // 在调用可能重入的宿主设置方法之前消费本次额度。
+            return true; // 本次仍须按实测结果复查，不能据此认定父级已接受留位。
+        }
+
+        void detached() { // 只在真实离窗时清空观察状态，不能由布局通知或焦点变化重置。
+            observe(false, false, false); // 不把上一窗口最后一次可见状态带到新窗口。
+            writes = 0; // 缓存行下次上屏有独立的纠偏机会。
+            width = 0; // 新窗口不沿用旧的几何比较基线。
+            blurred = returning = corrected = pending = false; // 离窗不是同窗口预览回归，所有旧机会作废。
+        }
+    }
+    static boolean replyFits(int padding, int required) { // 外框尺寸未变也须按当前引用各子项重新计算实际所需底距。
+        return padding >= 0 && required == padding; // 无效测量、差一像素或占用时间列的后写正文都不允许沿用旧时间。
     }
 
     static StampFit of(int left, int right, int bottom, int width, int height, int gapX, int gapY) { // 接受物理像素，未知或异常尺寸直接拒绝。

@@ -41,6 +41,7 @@ final class RowDecor implements View.OnLayoutChangeListener { // 由行根持有
     static boolean ready(View root) { // 返回的是实际主体归属，不以时间开关或头像是否可见判定。
         RowDecor active = current(root); // 每次从本轮行索引取值，避免使用已撤销的旧装饰。
         if (active == null || active.closed || active.geometry || active.root != root || !ChatRows.contains(root, active.target)) return false; // 只有占位或外框已移出时不算就绪。
+        if (active.size instanceof MediaSize size && !size.active()) return false; // 图片已返回而旧尺寸监听曾因移出失效时重装；宿主主动接管不重试。
         return active.text == null || ChatRows.contains(active.target, active.text.text); // 同一个文字容器也可能更换内部正文，不能继续沿用旧时间。
     }
 
