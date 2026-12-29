@@ -30,7 +30,7 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
                     try { // 局部处理目标版本不符、窗口入口变化或框架不兼容。
                         install(app); // 只在第一个匹配的应用上下文中完成适配。
                     } catch (Exception | LinkageError error) { // 将常规反射和接口链接失败限制在模块内。
-                        log("自有界面初始化中止，检查 TIM 版本和框架：" + error.getClass().getSimpleName()); // 不打印可能包含用户内容的异常详情。
+                        log("局部美化初始化中止，TIM 原页面保留：" + error.getClass().getSimpleName()); // 不打印可能包含用户内容的异常详情。
                     }
                 }
                 private final AtomicBoolean attached = new AtomicBoolean(); // 本次启动的安装闸门与包加载闸门分离。
@@ -52,29 +52,32 @@ public final class TotEntry implements IXposedHookLoadPackage { // 框架通过�
         }
     }
 
-    private static void install(Application app) throws Exception { // 核实宿主版本与启动配置后，分离安装自有主路由和关闭态设置入口。
+    private static void install(Application app) throws Exception { // 核实版本与配置后仅安装局部外观，不替换主页、聊天或资料 Activity。
         PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(), 0); // 仅查询宿主自己的版本，不枚举已安装应用。
         long code = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode; // 旧系统不调用尚不存在的长版本 API。
         if (!TotConfig.supported(info.versionName, code)) { // 防止同名但不同构建误套接口。
             log("未适配的 TIM 构建 " + code + "，仅支持 4.1.0 (4050)，已跳过。"); // 给出仅与版本有关的诊断。
-            return; // 未匹配时不安装界面创建或样式回调。
+            return; // 未匹配时不安装设置入口或局部样式回调。
         }
         AppearanceStore.Result initial = Appearance.start(appearanceFile(app), () -> app.getSharedPreferences(TotConfig.PREFS, Context.MODE_PRIVATE).getAll()); // 只在新文件缺失时读取旧模块偏好，不读取聊天数据。
-        log("启动配置读取：" + (initial.verified() ? "开关已核对为" + (initial.value.enabled ? "开启。" : "关闭。") : initial.description())); // 配置核对不代表页面已接管或保存成功。
-        if (!Appearance.startedEnabled()) { // 关闭状态才在原TIM设置主页保留模块自己的入口。
-            ClientWindowRouting.install(app); // 关闭态仍需独立外观载体供用户重新开启。
-            HostPalette.install(app.getClassLoader()); // 仅为关闭状态下的设置入口辨认宿主配色，不装聊天换肤。
-            SettingsHook.install(app); // 保留用户在 TIM 自身设置中管理模块的路径。
-            log("本次启动美化关闭，仅注册 TIM 设置内的 TOT 入口。"); // 不把关闭或配置读取失败说成界面已应用。
-            return; // 不安装主界面接管或原生聊天样式。
+        log("启动配置读取：" + (initial.verified() ? "开关已核对为" + (initial.value.enabled ? "开启。" : "关闭。") : initial.description())); // 配置核对不代表样式已经呈现或保存成功。
+        ClassLoader loader = app.getClassLoader(); // 所有局部适配继续使用此次真实宿主加载器。
+        HostPalette.install(loader); // 仅供 TIM 设置内的模块面板识别宿主配色，不修改宿主的全局主题。
+        try { // 设置入口失败不能阻止 TIM 原有导航，也不阻断独立的资料卡样式注册。
+            SettingsHook.install(app); // 总开关两态都在原 TIM 设置页打开模块自己的真实配置面板。
+        } catch (RuntimeException | LinkageError error) { // 只隔离设置监听安装的常规错误，保留宿主原页面。
+            log("TIM 设置内的 TOT 入口未能注册：" + error.getClass().getSimpleName()); // 只报告错误类别，不输出页面内容。
         }
-        ClientMainRouting.install(app); // 启用态先保护自有主页与聊天创建，不让无关外观载体失败阻断主路由。
-        try { // 自有主页内设置直接挂载，独立外观载体不是其前置条件。
-            ClientWindowRouting.install(app); // 保留已核实独立外观请求的保护和兼容入口。
-        } catch (Exception | LinkageError error) { // 此项失败不能撤销已经装好的主入口保护。
-            log("独立外观入口未就绪，自有主入口保留：" + error.getClass().getSimpleName()); // 固定说明阶段与错误类别，不输出原始异常。
+        if (!Appearance.startedEnabled()) { // 本次启动关闭时不注册资料卡美化，原资料页保持不变。
+            log("本次启动美化关闭；TIM 原页面和导航保持不变，仅保留设置入口。"); // 不把配置读取或设置注册当作视觉效果已经应用。
+            return; // 开关只控制局部美化，不再控制宿主窗口是否能正常创建。
         }
-        log("自有界面入口已注册；真实数据状态由各页面显示，尚非全客户端或真机验收结论。"); // 提示实际范围，避免把钩子注册当成功呈现。
+        try { // 资料卡接入不依赖原来独立客户端的 Activity 工厂或消息桥。
+            TimProfileHook.install(loader); // 在真实资料页上保留原控件、数据和点击，仅注册定点外观处理。
+        } catch (Exception | LinkageError error) { // 样式接入失败不拒绝宿主 Activity 创建，不丢掉原资料功能。
+            log("资料卡美化未能注册，TIM 原资料页保留：" + error.getClass().getSimpleName()); // 失败结果固定可读，不带目标或资料内容。
+        }
+        log("已采用宿主保留模式：主页、聊天、头像与资料导航仍由 TIM 处理；资料样式状态另见资料卡日志。"); // 明确本版边界，不将注册等同真机或全客户端复刻验收。
     }
 
     static void log(String status) { // 统一日志标识便于用户在管理器中筛选。

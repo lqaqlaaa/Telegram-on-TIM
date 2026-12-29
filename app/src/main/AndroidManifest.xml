@@ -5,7 +5,7 @@
         <!-- 将该 APK 标记为传统 Xposed 模块。 -->
         <meta-data android:name="xposedmodule" android:value="true" />
         <!-- 在模块管理器中明确首版适配范围。 -->
-        <meta-data android:name="xposeddescription" android:value="经典聊天外观。请在 TIM 4.1.0 (4050) 的设置中开启 TOT 并重启 TIM。" />
+        <meta-data android:name="xposeddescription" android:value="Telegram 风格资料卡外观，保留 TIM 原页面与功能。适配 TIM 4.1.0 (4050)，请在 TIM 设置中开启 TOT 后完全重启 TIM。" />
         <!-- 保留已验证的 LSPosed 最低兼容版本。 -->
         <meta-data android:name="xposedminversion" android:value="93" />
         <!-- 仅向管理器推荐 TIM，代码中还会独立校验包名与进程。 -->

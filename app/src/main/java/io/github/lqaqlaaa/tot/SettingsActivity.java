@@ -89,7 +89,8 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         title.setPadding(dp(18), dp(14), dp(18), dp(14)); // 为标题保留上下留白。
         body.addView(title); // 将模块名置于首行。
         int note = night ? 0xffbacddd : 0xff526779; // 让启动和磁盘说明在日夜背景下都可读。
-        row(label("本次启动的聊天外观开关：" + (Appearance.startedEnabled() ? "开" : "关"), 14, note)); // 只说明启动选择，不断言绘制效果。
+        row(label("本次启动的资料卡美化总开关：" + (Appearance.startedEnabled() ? "开" : "关"), 14, note)); // 仅报告启动选择，不代表资料卡效果已经验证。
+        row(label("本版本仅美化资料卡；主页、聊天及导航保留 TIM 原生页面。总开关变更保存后，须完全结束并重启 TIM。", 14, note)); // 明确当前作用范围与启动安装边界。
         diskStatus = label("磁盘：正在读取。", 14, note); // 未收到读盘结果前不展示推测值。
         row(diskStatus); // 将磁盘状态与下方可编辑的草稿分开。
         enabled = new Switch(context); // 由系统提供点击、滑动及读屏状态。
@@ -97,15 +98,17 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         enabled.setSwitchPadding(dp(12)); // 分开文字和滑块。
         enabled.setMinHeight(dp(50)); // 提供整行触摸区域。
         row(enabled); // 放在所有外观选项之前。
-        theme = choices("气泡主题", "跟随 TIM 经典", "经典日间", "深色", "日间蓝"); // 下标依次对应主题零至三。
+        theme = choices("资料卡主题", "跟随 TIM 经典", "经典日间", "深色", "日间蓝"); // 保留主题零至三的配置编号，仅供资料卡实际应用。
+        row(label("主题保存后供资料卡使用。以下聊天参数保留旧值，可编辑保存及本地预览，但本版本不应用于 TIM 聊天。", 14, note)); // 保留全部配置能力，不将存盘或示例误称为聊天已生效。
+        section("聊天参数（仅保留配置与本地预览）"); // 将未启用的聊天适配项与资料卡主题区分。
         incoming = field("接收气泡颜色", "留空跟随主题，如 FFFFFF", false); // 空值与纯黑独立表示。
         outgoing = field("发送气泡颜色", "留空跟随主题，如 D9FDD3", false); // 发送侧可独立恢复主题色。
         radius = field("圆角半径（dp）", "0 至 24", true); // 零表示直角。
         clock = choices("消息时间", "24 小时 · 21:08", "24 小时 · 21:08:05", "12 小时 · 9:08 PM", "12 小时 · 9:08:05 PM", "不显示"); // 与时间格式编号一一对应。
         size = field("图片和表情统一长边（dp）", "0 保留原始，或 72 至 240", true); // 原始尺寸不等同于最小尺寸。
-        wallpaper = choices("聊天背景", wallpaperLabels()); // 使用存储契约的选项与名称，读屏可定位单选控件。
-        row(label("切换只更新预览。请单独保存背景；本版本不会更换正式聊天页的背景。", 14, note)); // 说明独立保存及阶段生效范围，不把预览当作生产聊天接管。
-        caption = section("样式预览"); // 在示例前提示草稿状态。
+        wallpaper = choices("聊天背景（保留配置）", wallpaperLabels()); // 保留原枚举与独立存储契约，不应用于正式聊天。
+        row(label("切换只更新本地预览。背景配置须单独保存；保存不会更换 TIM 聊天背景，也不会提交其他外观草稿。", 14, note)); // 说明保存边界，防止误认为背景按钮提交整份表单。
+        caption = section("本地聊天示例（不应用于 TIM 聊天）"); // 在预览前明确不代表真实聊天效果。
         previewSurface = column(0); // 底图只放在 TOT 本地预览的外层。
         previewSurface.setMinimumHeight(dp(96)); // 即使没有气泡示例，也保留可见的背景面积。
         preview = column(10); // 为背景和气泡之间保留固定留白。
@@ -116,7 +119,7 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         wallpaperStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE); // 状态变化可由读屏播报，不夺取焦点。
         row(wallpaperStatus); // 保存按钮附近可查最后一次结果。
         saveWallpaperButton = new Button(context); // 使用系统按钮提供键盘和读屏操作。
-        saveWallpaperButton.setText("保存背景"); // 区分底部栏中原有的「保存」。
+        saveWallpaperButton.setText("保存背景配置"); // 仅写入保留参数，不表示已更换 TIM 聊天背景。
         saveWallpaperButton.setMinHeight(dp(48)); // 保证小屏仍有足够的点击高度。
         saveWallpaperButton.setSingleLine(false); // 允许大字号文字换行，不挤占原按钮栏。
         row(saveWallpaperButton); // 保存背景独占一行并随内容滚动。
@@ -166,7 +169,7 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
 
     private void refreshSwitch() { // 开关草稿独立于启动选择与最近的磁盘状态。
         if (binding) return; // 等待整份配置回填完毕。
-        enabled.setText(enabled.isChecked() ? "当前草稿：聊天外观开启" : "当前草稿：聊天外观关闭"); // 明示待提交的开关值。
+        enabled.setText(enabled.isChecked() ? "当前草稿：资料卡美化开启（保存后须重启）" : "当前草稿：资料卡美化关闭（保存后须重启）"); // 明示总开关草稿及完整重启要求，不承诺即时启停。
         refresh(); // 同步预览，不触发写盘。
     }
 
@@ -228,11 +231,11 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         refreshWallpaper(); // 即使气泡字段暂时无效，背景也能随主题即时更新。
         Appearance a = draft(false); // 不因临时空值弹出错误。
         if (a == null) { // 不让旧示例被误解为当前输入的效果。
-            caption.setText("背景预览 · 请检查颜色和尺寸以恢复气泡示例"); // 说明底图和气泡的预览状态不同。
+            caption.setText("本地背景示例 · 颜色或尺寸无效；不应用于 TIM 聊天"); // 明确示例错误与正式聊天无关。
             preview.setVisibility(View.INVISIBLE); // 隐藏无效示例并保留占位，底图仍可见。
             return; // 不绘制未经校验的颜色和尺寸。
         }
-        caption.setText(a.enabled ? "样式预览 · 示例对话" : "样式预览 · 总开关已关闭"); // 预览不代表已经启用。
+        caption.setText("本地聊天示例 · 仅预览保留参数，不应用于 TIM 聊天"); // 总开关只控制资料卡，不暗示开启后聊天示例会生效。
         preview.setVisibility(View.VISIBLE); // 合法输入恢复显示。
         preview.removeAllViews(); // 仅替换本地示例，不累加旧视图。
         bubble(a, false, "到哪儿啦？"); // 左侧显示接收气泡。
@@ -346,7 +349,7 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
         boolean verified = r != null && r.verified(); // 只有正式文件完整复核通过才确认保存。
         String hint = ""; // 未复核或开关未变时不提示重启。
         if (verified && r.value.enabled != Appearance.startedEnabled()) hint = "请完全结束 TIM 后重启。"; // 只比较磁盘值与本次启动选择。
-        else if (writing && verified && r.value.enabled) hint = "重新进入会话可查看样式。"; // 已开启且开关未变时仅说明样式查看方式。
+        else if (writing && verified && r.value.enabled) hint = "请重新进入或恢复资料页检查主题；聊天参数仅保存，不应用于 TIM 聊天。"; // 资料卡由对应 Hook 在重入或恢复时刷新，不将保存复核视为真机效果验收。
         diskStatus.setText("磁盘：" + detail + hint); // 保留来源或失败原因，不用草稿代替磁盘值。
         if (!writing || verified) bind(r == null ? Appearance.defaults() : r.value); // 初读采用返回值，保存失败则完整保留输入。
         busy(null, false); // 回显完成后才允许编辑和重试。
@@ -376,7 +379,7 @@ final class SettingsActivity implements TextWatcher, AdapterView.OnItemSelectedL
             view.setEnabled(!pending); // 读写未完成时禁止操作。
         }
         saveButton.setText(progress == null ? "保存" : progress); // 原按钮不显示背景保存进度。
-        saveWallpaperButton.setText(wallpaperWriting ? "保存背景中" : "保存背景"); // 仅背景按钮显示自己的提交进度。
+        saveWallpaperButton.setText(wallpaperWriting ? "保存背景配置中" : "保存背景配置"); // 始终标明仅提交背景配置，避免读写结束后恢复为误导名称。
         updateWallpaperButton(); // 背景按钮仍受选择是否已落盘的约束。
     }
 
