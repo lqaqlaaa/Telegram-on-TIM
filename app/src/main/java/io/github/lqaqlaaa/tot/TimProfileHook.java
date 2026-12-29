@@ -30,6 +30,28 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
     private static final String BOTTOM = "com.tencent.mobileqq.profilecard.container.bottomcontainer.BaseProfileBottomContainer"; // 4050 原生底部业务按钮组件。
     private static final String CELL = "com.tencent.mobileqq.profilecard.ProfileCellView"; // 只装饰已核实的原资料行。
     private static final String BUTTON = "com.tencent.biz.qui.quibutton.QUIButton"; // 已核实继承 Button，保留其业务对象。
+    private static final int HOST_HEADER_CONTAINER_ID = 0x7f091e71; // TIM 4050 的 initProfileCardLayout 与 r/i/azv.xml 核实的头部资源 ID。
+    private static final int HOST_CONTENT_CONTAINER_ID = 0x7f091e79; // TIM 4050 的 initProfileCardLayout 与 r/i/azv.xml 核实的资料内容容器资源 ID。
+    private static final int HOST_TITLE_CONTAINER_ID = 0x7f093146; // TIM 4050 的 initProfileCardLayout 与 r/i/b0y.xml 核实的标题容器资源 ID。
+    private static final int HOST_BOTTOM_CONTAINER_ID = 0x7f09311f; // TIM 4050 的 initProfileCardLayout 与 r/i/b0y.xml 核实的底部容器资源 ID。
+    private static final int HOST_PROFILE_LIST_ID = 0x7f090d68; // TIM 4050 的 initProfileCardLayout 与 r/i/b0y.xml 核实的原资料列表资源 ID。
+    private static final int HOST_AVATAR_ID = 0x7f091e6b; // TIM 4050 的 TimProfileHeaderView.initHeadUI 与 r/i/e41.xml 核实的 AvatarLayout 资源 ID。
+    private static final int HOST_PROFILE_NAME_ID = 0x7f092b50; // TIM 4050 的 TimProfileHeaderView.initHeadUI 与 r/i/e41.xml 核实的姓名资源 ID。
+    private static final int HOST_PROFILE_SIGNATURE_ID = 0x7f09445c; // TIM 4050 的 TimProfileHeaderView.initHeadUI 与 r/i/e41.xml 核实的签名资源 ID。
+    private static final int HOST_AVATAR_IMAGE_ID = 0x7f090658; // TIM 4050 的 TimProfileHeaderView.initHeadUI 与 r/i/e41.xml 核实的 QQProAvatarView 资源 ID。
+    private static final int HOST_TITLE_TEXT_ID = 0x77050040; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包中心标题 ID。
+    private static final int HOST_TITLE_BACKGROUND_ID = 0x77050072; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包 mTitleBg ID。
+    private static final int HOST_TITLE_BAR_ID = 0x77050052; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包 mProfileCardTitleBar ID。
+    private static final int HOST_TITLE_ACTION_TEXT_ID = 0x7705003f; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包右侧文字 ID。
+    private static final int HOST_TITLE_BACK_ICON_ID = 0x77050039; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包返回图标 ID。
+    private static final int HOST_TITLE_MORE_ICON_ID = 0x7705003b; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包更多图标 ID。
+    private static final int HOST_TITLE_SETTINGS_ICON_ID = 0x7705003d; // TIM 4050 的 BaseTimProfileTitleContainer.initViews 核实的宿主动态资源包设置图标 ID。
+    private static final int HOST_ROW_NAME_ID = 0x7f093132; // TIM 4050 的 ProfileCellView 构造与 r/i/d3m.xml 核实的资料行标签资源 ID。
+    private static final int HOST_ROW_CONTENT_ID = 0x7f093126; // TIM 4050 的 ProfileCellView 构造与 r/i/d3m.xml 核实的资料行内容资源 ID。
+    private static final int HOST_ROW_BODY_ID = 0x7f090e44; // TIM 4050 的 ProfileCellView 所加载 r/i/d3m.xml 核实的 ConstraintLayout 根资源 ID。
+    private static final int HOST_ROW_SEPARATOR_ID = 0x7f092196; // TIM 4050 的 ProfileCellView 构造与 r/i/d3m.xml 核实的原分隔线资源 ID。
+    private static final int HOST_BOTTOM_BUTTONS_ID = 0x7f090943; // TIM 4050 的 BaseProfileBottomContainer.initViews 核实的 mBtnsContainer 资源 ID。
+    private static final int HOST_BOTTOM_ACTION_ASSIGNED_ID = 0x77050019; // TIM 4050 的 BaseProfileBottomContainer.getQUIButton 通过 setId 赋给原按钮的固定 ID，非凭布局资源名称推断。
     private static final Set<String> reported = new HashSet<>(); // 不把异常详情、昵称或账号写入日志。
     private static boolean installed; // 仅在本组钩子全部注册后置位。
     private static final ViewOutlineProvider ROUND = new ViewOutlineProvider() { // 共享无页面引用的头像轮廓提供器。
@@ -132,14 +154,14 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
             View bottom = field(host, "mBottomContainerView"); // 已核实 b0y.xml 的 FrameLayout。
             View list = field(host, "mProfileListView"); // 已核实字段实际类型为 PullToZoomHeaderListView。
             if (!(content instanceof LinearLayout) || !(header instanceof android.widget.FrameLayout) || !(title instanceof android.widget.FrameLayout) || !(bottom instanceof android.widget.FrameLayout) || !(list instanceof ViewGroup)) return; // 原布局创建尚未结束时不猜类型。
-            if (header.getId() != 2131304049 || panel == null || panel.getId() != 2131304057 || title.getId() != 2131308870 || bottom.getId() != 2131308831 || list.getId() != 2131299688) { // 字段与精确资源编号必须同时匹配。
+            if (header.getId() != HOST_HEADER_CONTAINER_ID || panel == null || panel.getId() != HOST_CONTENT_CONTAINER_ID || title.getId() != HOST_TITLE_CONTAINER_ID || bottom.getId() != HOST_BOTTOM_CONTAINER_ID || list.getId() != HOST_PROFILE_LIST_ID) { // 字段与精确资源编号必须同时匹配。
                 report("资料卡原布局锚点不匹配，保留 TIM 原有功能。"); // 不扩大到泛遍历或其他资料页面。
                 return; // 不修改未知布局。
             }
-            View avatarAnchor = header.findViewById(2131304043); // 写入任何视觉属性前先确认原头像组件已完成加载。
-            View nameAnchor = header.findViewById(2131307344); // 只核实原姓名控件类型，不读取姓名内容。
-            View signAnchor = header.findViewById(2131313756); // 原签名即使被宿主隐藏也必须仍是原文本控件。
-            View titleAnchor = title.findViewById(1996816448); // 原标题组件未加载时不能报告完整样式已应用。
+            View avatarAnchor = header.findViewById(HOST_AVATAR_ID); // 写入任何视觉属性前先确认原头像组件已完成加载。
+            View nameAnchor = header.findViewById(HOST_PROFILE_NAME_ID); // 只核实原姓名控件类型，不读取姓名内容。
+            View signAnchor = header.findViewById(HOST_PROFILE_SIGNATURE_ID); // 原签名即使被宿主隐藏也必须仍是原文本控件。
+            View titleAnchor = title.findViewById(HOST_TITLE_TEXT_ID); // 原标题组件未加载时不能报告完整样式已应用。
             if (avatarAnchor == null || !"com.tencent.mobileqq.vas.avatar.AvatarLayout".equals(avatarAnchor.getClass().getName()) || !(avatarAnchor.getParent() instanceof RelativeLayout) || !(avatarAnchor.getLayoutParams() instanceof RelativeLayout.LayoutParams) || !(nameAnchor instanceof TextView) || !(signAnchor instanceof TextView) || !(titleAnchor instanceof TextView)) { // 原创建与原更新事件负责下一次检查，不排队轮询。
                 report("资料卡原头部或导航组件尚未就绪，保留原界面并等待原生组件事件。"); // 明确区分等待组件与已经完成视觉赋值。
                 return; // 组件未齐时不留下部分蓝头或提前输出成功日志。
@@ -170,9 +192,9 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
     }
 
     private static void styleHeader(View header, int blue) { // 不移动、重建或替换任何资料控件。
-        View avatar = header.findViewById(2131304043); // TimProfileHeaderView.initHeadUI 的原 AvatarLayout。
-        View name = header.findViewById(2131307344); // 原 EllipsizeWithImageSpanTextView 姓名。
-        View sign = header.findViewById(2131313756); // 原 EllipsizeWithImageSpanTextView 签名。
+        View avatar = header.findViewById(HOST_AVATAR_ID); // TimProfileHeaderView.initHeadUI 的原 AvatarLayout。
+        View name = header.findViewById(HOST_PROFILE_NAME_ID); // 原 EllipsizeWithImageSpanTextView 姓名。
+        View sign = header.findViewById(HOST_PROFILE_SIGNATURE_ID); // 原 EllipsizeWithImageSpanTextView 签名。
         if (avatar == null || !"com.tencent.mobileqq.vas.avatar.AvatarLayout".equals(avatar.getClass().getName()) || !(name instanceof TextView) || !(sign instanceof TextView)) return; // 原组件未加载时不创建假姓名或头像。
         if (!(avatar.getParent() instanceof RelativeLayout) || !(avatar.getLayoutParams() instanceof RelativeLayout.LayoutParams)) return; // 只适配核实过的 e41.xml 原布局。
         RelativeLayout hero = (RelativeLayout) avatar.getParent(); // 这是原业务头部，不是新增容器。
@@ -183,7 +205,7 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
         params.height = dp(avatar, 72); // 正方形尺寸与 Telegram 经典头部层次对应。
         params.setMarginStart(dp(avatar, 24)); // 姓名列仍以原 avatar ID 为相对锚点。
         avatar.setLayoutParams(params); // 不更换头像、编辑图标或原点击监听。
-        View image = avatar.findViewById(2131297880); // initHeadUI 明确绑定的 QQProAvatarView。
+        View image = avatar.findViewById(HOST_AVATAR_IMAGE_ID); // initHeadUI 明确绑定的 QQProAvatarView。
         if (image != null && "com.tencent.mobileqq.proavatar.QQProAvatarView".equals(image.getClass().getName())) { // 不裁剪整个 AvatarLayout，避免裁掉原编辑入口。
             image.setOutlineProvider(ROUND); // 只改变原头像图片的显示轮廓。
             image.setClipToOutline(true); // 原图像内容、加载器和触摸仍由宿主拥有。
@@ -193,16 +215,16 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
     }
 
     private static void styleTitle(View title, int blue) { // 编号来自 BaseTimProfileTitleContainer.initViews。
-        View background = title.findViewById(1996816498); // 原 mTitleBg，不能替换整个标题组件。
+        View background = title.findViewById(HOST_TITLE_BACKGROUND_ID); // 原 mTitleBg，不能替换整个标题组件。
         if (background != null) background.setBackgroundColor(blue); // 保留原状态栏安全区和滚动行为。
-        View bar = title.findViewById(1996816466); // 原 mProfileCardTitleBar。
+        View bar = title.findViewById(HOST_TITLE_BAR_ID); // 原 mProfileCardTitleBar。
         if (bar != null) bar.setBackgroundColor(blue); // 不改变原高度或点击属性。
-        int[] labels = {1996816448, 1996816447}; // 原中心标题与右侧文字操作。
+        int[] labels = {HOST_TITLE_TEXT_ID, HOST_TITLE_ACTION_TEXT_ID}; // 原中心标题与右侧文字操作。
         for (int id : labels) { // 只处理固定两个文字目标。
             View view = title.findViewById(id); // 不读取标题或操作文案。
-            if (view instanceof TextView) text((TextView) view, 0xFFFFFFFF, id == 1996816448 ? 20 : 16, Typeface.DEFAULT); // 白字保持蓝头可读性。
+            if (view instanceof TextView) text((TextView) view, 0xFFFFFFFF, id == HOST_TITLE_TEXT_ID ? 20 : 16, Typeface.DEFAULT); // 白字保持蓝头可读性。
         }
-        int[] icons = {1996816441, 1996816443, 1996816445}; // 原返回、更多与设置图像。
+        int[] icons = {HOST_TITLE_BACK_ICON_ID, HOST_TITLE_MORE_ICON_ID, HOST_TITLE_SETTINGS_ICON_ID}; // 原返回、更多与设置图像。
         for (int id : icons) { // 不增加图标或伪造任何点击动作。
             View view = title.findViewById(id); // 未出现的操作仍由 TIM 决定。
             if (view instanceof ImageView) ((ImageView) view).setImageTintList(states(0xFFFFFFFF)); // 保留原 Drawable 和禁用态区分。
@@ -211,20 +233,20 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
 
     private static void styleRow(View row, ClientTheme colors) { // Adapter 后置绑定与现有直接行共用此实现。
         if (row == null || !CELL.equals(row.getClass().getName())) return; // 分隔、学校添加及未知行保持原样，不冒充完整适配。
-        View name = row.findViewById(2131308850); // ProfileCellView 构造核实的 mTvProfileName。
-        View value = row.findViewById(2131308838); // ProfileCellView 构造核实的 mTvProfileContent。
+        View name = row.findViewById(HOST_ROW_NAME_ID); // ProfileCellView 构造核实的 mTvProfileName。
+        View value = row.findViewById(HOST_ROW_CONTENT_ID); // ProfileCellView 构造核实的 mTvProfileContent。
         if (!(name instanceof TextView) || !(value instanceof TextView)) return; // 不猜测其他布局的标签与内容。
         row.setBackground(ripple(colors.surface, colors.accent)); // 原行变为无圆角平面，监听和返回对象不变。
-        View body = row.findViewById(0x7f090e44); // d3m.xml 的原 ConstraintLayout 根。
+        View body = row.findViewById(HOST_ROW_BODY_ID); // d3m.xml 的原 ConstraintLayout 根。
         if (body != null) body.setBackgroundColor(colors.surface); // 去掉子布局可能恢复的卡片底色。
         text((TextView) name, colors.accent, 14, Typeface.DEFAULT); // 标签使用 Telegram 蓝色层次。
         text((TextView) value, colors.text, 16, Typeface.DEFAULT); // 真实原绑定值作为较大的主文字。
-        View separator = row.findViewById(2131304854); // 原分隔线的可见性仍由 Adapter 分组规则控制。
+        View separator = row.findViewById(HOST_ROW_SEPARATOR_ID); // 原分隔线的可见性仍由 Adapter 分组规则控制。
         if (separator != null) separator.setBackgroundColor(colors.divider); // 只改颜色，不调用显示或隐藏接口。
     }
 
     private static void styleBottom(View bottom, ClientTheme colors) { // 只在精确资料底栏内处理原业务按钮。
-        View view = bottom.findViewById(2131298627); // BaseProfileBottomContainer.initViews 的 mBtnsContainer。
+        View view = bottom.findViewById(HOST_BOTTOM_BUTTONS_ID); // BaseProfileBottomContainer.initViews 的 mBtnsContainer。
         if (!(view instanceof LinearLayout)) return; // 底部组件尚未创建时不补造按钮。
         LinearLayout buttons = (LinearLayout) view; // 保留原按钮顺序、权重和所有状态。
         buttons.setBackgroundColor(colors.surface); // 平面操作栏不引入阴影或玻璃效果。
@@ -239,7 +261,7 @@ final class TimProfileHook { // 独立实现原生资料页换肤，不复用未
     }
 
     private static void styleButton(View view, ClientTheme colors) { // 类型及固定编号双重限制修改目标。
-        if (!BUTTON.equals(view.getClass().getName()) || view.getId() != 1996816409 || !(view instanceof TextView)) return; // 不是原资料操作按钮就保持原样。
+        if (!BUTTON.equals(view.getClass().getName()) || view.getId() != HOST_BOTTOM_ACTION_ASSIGNED_ID || !(view instanceof TextView)) return; // 不是原资料操作按钮就保持原样。
         view.setBackground(ripple(colors.surface, colors.accent)); // 原按钮只变为平面文字操作，保留按压反馈。
         view.setElevation(0); // 去除原控件阴影，不影响业务状态。
         view.setStateListAnimator(null); // 防止原按钮按压动画重新产生凸起阴影。
