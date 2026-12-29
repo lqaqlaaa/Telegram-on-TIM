@@ -54,15 +54,28 @@ jobs: # 将测试、检查与产物上传放在同一个作业中。
           else # 保存初次 Gradle 的真实退出状态。
             build_status=$? # 若不满足重试条件，按原状态结束。
           fi
-          if compgen -G 'app/build/test-results/testDebugUnitTest/TEST-*.xml' >/dev/null || grep -Eq 'Compilation failed|There were failing tests|Lint found (fatal )?errors' "$trace"; then # 已有测试报告或源码故障时，不用重试掩盖失败。
-            exit "$build_status" # 保留首轮的报告和退出状态。
-          fi
-          if ! grep -Fq 'HttpErrorStatusCodeException' "$trace" || ! grep -Eq 'Received status code (408|429|500|502|503|504)([^0-9]|$)' "$trace"; then # 只承认明确的临时 HTTP 响应，不重试 401、403、404 或未知错误。
-            exit "$build_status" # 其他失败直接交给诊断步骤。
-          fi
-          printf '%s\n' '::notice::Gradle 遇到临时 HTTP 错误，15 秒后按原任务重试一次。' # 在公开注解中说明为何出现第二次尝试。
-          sleep 15 # 给暂时限流或服务器故障留恢复时间。
-          build_android # 仅重试一次；再次失败将按真实状态阻止校验与上传。
+          retry_allowed() { # 每次等待及重试前重新核对最近一次构建是否仅允许网络重试。
+            if compgen -G 'app/build/test-results/testDebugUnitTest/TEST-*.xml' >/dev/null || grep -Eq 'Compilation failed|There were failing tests|Lint found (fatal )?errors' "$trace"; then # 已有测试报告或明确源码检查错误时立即停止。
+              return 1 # 禁止重试清理已有报告或掩盖编译、测试及 Lint 失败。
+            fi # 未出现停止条件时才继续核对 HTTP 错误。
+            grep -Fq 'HttpErrorStatusCodeException' "$trace" && grep -Eq 'Received status code (408|429|500|502|503|504)([^0-9]|$)' "$trace" # 同时要求明确异常类及允许的临时 HTTP 状态码。
+          } # 所有尝试共用相同条件，不降低验收标准。
+          for delay in 60 180; do # 初次失败后最多再试两次，依次等待一分钟和三分钟。
+            if ! retry_allowed; then # 等待前重查停止条件与最近一次 HTTP 错误。
+              exit "$build_status" # 不符合条件时保留最近一次构建的原退出码。
+            fi # 只有可重试的临时 HTTP 失败才进入退避。
+            printf '::notice::Gradle 遇到临时 HTTP 错误，%s 秒后按原四项任务重试。\n' "$delay" # 只公开受控等待秒数，不输出请求地址或异常原文。
+            sleep "$delay" # 有上限地退避，给限流及临时服务器故障留出恢复时间。
+            if ! retry_allowed; then # 实际重试前再次检查，等待期间出现报告或明确错误也必须停止。
+              exit "$build_status" # 检查命令不得覆盖最近一次构建的失败状态。
+            fi # 再次满足条件后才执行完全相同的构建函数。
+            if build_android; then # 每次仍执行原四项 Gradle 任务，不跳过检查。
+              exit 0 # 仅真实构建成功才进入后续报告、签名及产物校验。
+            else # 记录这一次真实失败，供下一轮门控或最终退出使用。
+              build_status=$? # 不把 grep、sleep 或循环状态冒充 Gradle 失败码。
+            fi # 下一轮先检查本次新日志与已生成的测试报告。
+          done # 两次重试预算耗尽后不再请求依赖或启动构建。
+          exit "$build_status" # 按最后一次实际构建的原失败状态结束。
 
       - name: 标注失败任务、Java 编译和 Lint 位置 # 仅在构建失败时读取现有报告，不改变 Gradle 结论。
         if: ${{ failure() && steps.build.outcome == 'failure' }} # 测试或编译先失败时可能没有报告。
